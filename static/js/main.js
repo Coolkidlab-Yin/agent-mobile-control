@@ -5,17 +5,24 @@
 /* ---------- 啟動 ---------- */
 $("#search").addEventListener("input", renderRooms);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) {
-    loadRooms(true);
-    if (current && current.sid && !activeRun) {
-      api("/api/status").then((st) => {
-        const info = st.running[current.sid];
-        if (info) attachRun(info.run_id, info.n_events, true, info.peer);
-        else loadHistory().then(() => startWatch()).catch(() => {});
-      }).catch(() => {});
-    }
+  if (document.hidden) return;
+  // 人在聊天室裡就不抓首頁（關房時會抓）；回前景不整份重載歷史，正在往上看的位置不會被拉到底
+  if (!current) { loadRooms(true); return; }
+  if (activeRun) {
+    // iOS 切到背景後事件流常靜靜死掉、不會觸發 onerror：直接關掉，從已收到的下一則重接
+    attachRun(activeRun.id, activeRun.next, true, activeRun.peer);
+  } else if (watchTimer && watchTick) {
+    watchTick();
+  } else if (current.sid) {
+    const room = current;
+    api("/api/status").then((st) => {
+      if (current !== room || activeRun) return;
+      const info = st.running[current.sid];
+      if (info) attachRun(info.run_id, info.n_events, true, info.peer);
+      else loadHistory().then((d) => { if (d) startWatch(); }).catch(() => {});
+    }).catch(() => {});
   }
 });
-roomsTimer = setInterval(() => { if (!document.hidden && !current) loadRooms(true); }, 25000);
+roomsTimer = setInterval(() => { if (!document.hidden && !current && !homeLoading) loadRooms(true); }, 25000);
 void roomsTimer;
 loadRooms();

@@ -4,16 +4,19 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -109,11 +112,6 @@ async def _peer_startup():
 
 
 @app.on_event("startup")
-async def _warm_rooms():
-    asyncio.get_event_loop().run_in_executor(None, scan_rooms)
-
-
-@app.on_event("startup")
 async def _restore_state():
     """上一次啟動沒收尾的 run 標成「結果不明」載回來，順手清七天前的舊紀錄。"""
     try:
@@ -127,34 +125,166 @@ async def _restore_state():
         log.warning("state store unavailable: %s", e)
 
 
+def _warm_home():
+    """背景暖機：先算一次首頁（手機第一次開首頁若剛好在算，排同一把鎖拿這份），再暖封存的房（?all=1 第一次 28 秒）。
+    房間清單、成果與變更的快取都在這裡順便暖好。放在 _restore_state 之後：要等授權卡載回來。"""
+    try:
+        home()
+        _home_build(True)
+    except Exception as e:
+        log.warning("warm home failed: %s", e)
+
+
+@app.on_event("startup")
+async def _warm():
+    threading.Thread(target=_warm_home, name="warm-home", daemon=True).start()
+
+
 @app.on_event("shutdown")
 async def _peer_shutdown():
     _peer_unregister()
 
 
-@app.middleware("http")
-async def require_token(request: Request, call_next):
-    """設了 auth_token 就每個請求都要帶。來自本機的連線放行（本機＝已經坐在電腦前）。"""
+LOCAL_CLIENTS = ("127.0.0.1", "::1")
+AUTH_COOKIE = "cc_auth"
+# 沒登入也要拿得到的：登入頁本身、加到主畫面用的圖示與 manifest
+LONG_POLL_RE = re.compile(r"/api/(?:perm|ask)/[^/]+")
+OPEN_PATHS = {"/login", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/static/manifest.webmanifest"}
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _same(a, b):
+    # compare_digest 遇到非 ASCII 的 str 會丟 TypeError，一律轉 bytes 再比
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _host_allowed(host, request):
+    """Host／Origin 白名單：本機名、伺服器實際收這條連線的位址（Tailscale 晚連上才補開也跟得上）、config 的 extra_hosts。
+    擋 DNS rebinding：惡意網域解析到 127.0.0.1 時，Host 會是那個網域名。"""
+    if not host:
+        return False
+    server = request.scope.get("server") or ("",)
+    extra = CONFIG["extra_hosts"] if isinstance(CONFIG["extra_hosts"], list) else []
+    return host in {"127.0.0.1", "localhost", "::1", str(server[0]).casefold()} | {str(h).casefold() for h in extra}
+
+
+def _authed(request, token):
+    if _same(request.headers.get("x-auth-token", ""), token):
+        return True
+    return _same(request.cookies.get(AUTH_COOKIE, ""), _token_hash(token))
+
+
+async def _guard(request: Request):
+    """回 None＝放行；否則回要直接送出的拒絕回應。"""
+    host = request.headers.get("host", "")
+    origin = request.headers.get("origin")
+    try:   # 怪 Host／Origin（"[::1"、"http://["）urlsplit 會丟 ValueError：當壞請求，不要 500＋traceback
+        host_ok = _host_allowed(urlsplit("//" + host).hostname, request)
+        origin_netloc = urlsplit(origin).netloc.casefold() if origin is not None else None
+    except ValueError:
+        return JSONResponse({"detail": "Host 或 Origin 格式不對"}, status_code=400)
+    if not host_ok:
+        return JSONResponse({"detail": "Host 不在允許清單"}, status_code=400)
+    # 帶 Origin 就要同源（含 port）：只比主機名的話，本機別的 port 的網頁（例如 localhost:5173 的開發伺服器）
+    # 能跨 port 送無 body 的 POST（刪房、停止）。Host 上面已過白名單，相等就一定在白名單內；"null" 一律擋
+    if origin is not None and origin_netloc != host.casefold():
+        return JSONResponse({"detail": "跨站請求不允許"}, status_code=403)
     token = CONFIG["auth_token"]
-    if token:
-        client = request.client.host if request.client else ""
-        if client not in ("127.0.0.1", "::1"):
-            given = (request.headers.get("x-auth-token")
-                     or request.query_params.get("token") or "")
-            if not secrets.compare_digest(given, token):
-                return JSONResponse({"detail": "沒有權限"}, status_code=401)
-    return await call_next(request)
+    client = request.client.host if request.client else ""
+    path = request.url.path
+    # 本機來源免驗（hooks、mods 都靠這個）
+    if not token or client in LOCAL_CLIENTS or path in OPEN_PATHS or re.fullmatch(r"/static/icon-[\w-]+\.png", path):
+        return None
+    if _authed(request, token):
+        return None
+    if path == "/" and request.method == "GET":
+        return RedirectResponse("/login", status_code=303)
+    return JSONResponse({"detail": "沒有權限"}, status_code=401)
 
 
 @app.middleware("http")
-async def _timing(request: Request, call_next):
-    """手機那頭喊慢時的量尺：非本機來源每個請求都記耗時；本機只記超過 1 秒的。"""
+async def _gate(request: Request, call_next):
+    """所有請求的單一入口：Host／Origin 檢查 → 認證 → 安全標頭 → 計時。
+    合成一層：以前兩層 BaseHTTPMiddleware，客戶端中途斷線會噴 RuntimeError: No response returned。
+    計時是手機那頭喊慢時的量尺：非本機來源每個請求都記耗時；本機只記超過 1 秒的。"""
     t0 = time.perf_counter()
-    resp = await call_next(request)
+    resp = await _guard(request)
+    if resp is None:
+        try:
+            resp = await call_next(request)
+        except RuntimeError as e:
+            # 只吞「客戶端走了」這一種；其他 RuntimeError 是真的 bug，照常丟出去留 traceback
+            if str(e) != "No response returned." or not await request.is_disconnected():
+                raise
+            resp = Response(status_code=499)   # 客戶端自己走了，沒有人收得到回應，不必留 traceback
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")   # 不用 DENY：看 PDF 是本站 iframe 開 /api/file
     dt = time.perf_counter() - t0
     client = request.client.host if request.client else ""
-    if client not in ("127.0.0.1", "::1") or dt > 1.0:
+    # hook 的長輪詢本來就等約 20 秒，超過 1 秒就記會占掉 log 三成；超過 25 秒才算真的慢
+    slow = 25.0 if request.method == "GET" and LONG_POLL_RE.fullmatch(request.url.path) else 1.0
+    if client not in LOCAL_CLIENTS or dt > slow:
         log.info("req %s %s %s -> %s %.3fs", client, request.method, request.url.path, resp.status_code, dt)
+    return resp
+
+
+_LOGIN_PAGE = """<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>登入 claude-chat</title>
+<style>
+:root { --bg: #f7f2ec; --fg: #1f1b16; --muted: #6b6259; --line: #cfc6bb; --accent: #b4572e; --err: #b3261e; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #16130f; --fg: #f1ebe4; --muted: #a89e93; --line: #4a423a; --accent: #e08a5e; --err: #ff8a80; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+       background: var(--bg); color: var(--fg); padding: 16px;
+       font: 16px/1.5 system-ui, -apple-system, "Noto Sans TC", sans-serif; }
+form { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 12px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+p { margin: 0; color: var(--muted); }
+input, button { font-size: 16px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); }
+input { background: transparent; color: var(--fg); }
+button { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.err { color: var(--err); font-weight: 600; }
+</style></head>
+<body><form method="post" action="/login">
+<h1>claude-chat</h1>
+<p>貼上通行碼（config.json 的 auth_token），這支手機會記住一年。</p>
+%ERR%
+<input type="password" name="token" autocomplete="current-password" aria-label="通行碼" required autofocus>
+<button type="submit">登入</button>
+</form></body></html>"""
+
+
+def _login_page(err="", status=200):
+    return HTMLResponse(_LOGIN_PAGE.replace("%ERR%", f'<p class="err">{err}</p>' if err else ""), status_code=status,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/login")
+def login_page():
+    if not CONFIG["auth_token"]:
+        return RedirectResponse("/", status_code=303)   # 沒設通行碼＝不用登入
+    return _login_page()
+
+
+@app.post("/login")
+async def login(token: str = Form("")):
+    want = CONFIG["auth_token"]
+    if not want:
+        return RedirectResponse("/", status_code=303)
+    if not _same(token, want):
+        await asyncio.sleep(1)   # 最便宜的防暴力嘗試
+        return _login_page("通行碼不對", 401)
+    resp = RedirectResponse("/", status_code=303)
+    # lax 不用 strict：從別的 App 點連結進來，strict 不帶 cookie 會被踢去登入頁重打通行碼；防跨站靠 _guard 的同源 Origin 檢查
+    resp.set_cookie(AUTH_COOKIE, _token_hash(want), max_age=31536000, path="/", httponly=True, samesite="lax")
     return resp
 
 
@@ -218,7 +348,7 @@ async def upload(file: UploadFile = File(...)):
     if ext not in UPLOAD_EXTS:
         raise HTTPException(400, "只收圖片（png/jpg/gif/webp）或文件（pdf/txt/md/csv/json）")
     UPLOAD_DIR.mkdir(exist_ok=True)
-    if _upload_dir_size() >= UPLOAD_QUOTA:
+    if await asyncio.to_thread(_upload_dir_size) >= UPLOAD_QUOTA:   # 逐檔 stat 整個資料夾，不在事件迴圈上做
         raise HTTPException(507, "上傳資料夾已滿，先清一下 uploads/")
 
     name = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12] + ext
@@ -258,12 +388,18 @@ async def upload(file: UploadFile = File(...)):
     return {"path": str(dest), "name": name, "size": total}
 
 
+def _is_drive_path(s):
+    """X:\\ 或 X:/ 開頭的本機磁碟路徑；UNC、\\\\?\\、相對路徑一律不是。"""
+    return bool(re.match(r"[A-Za-z]:[\\/]", s or ""))
+
+
 @app.get("/api/file")
 def serve_file(path: str):
     """把本機檔案端給手機看（影片/圖片預覽用）。開放範圍由 config 決定。"""
+    # 先擋再碰檔案系統：UNC（\\host\share）一 resolve 就會對外連 SMB，可能把 NTLM 雜湊送出去
+    if not _is_drive_path(path):
+        raise HTTPException(400, "要用完整路徑（X:\\ 開頭）")
     p = Path(path)
-    if not p.is_absolute():
-        raise HTTPException(400, "要用完整路徑")
     try:
         rp = p.resolve(strict=True)
     except OSError:
@@ -278,9 +414,16 @@ def serve_file(path: str):
     if ext in ACTIVE_CONTENT_EXTS or ext not in INLINE_OK_EXTS:
         # filename 一設，Starlette 會加 Content-Disposition: attachment，
         # 瀏覽器就不會把它當同源網頁執行
-        return FileResponse(str(rp), filename=rp.name,
-                            media_type="application/octet-stream")
-    return FileResponse(str(rp))
+        resp = FileResponse(str(rp), filename=rp.name, media_type="application/octet-stream")
+    else:
+        resp = FileResponse(str(rp))
+    # FileResponse 要到送出時才開檔；先試開一次，讀不到（被鎖、沒權限）回 403，不要 500＋traceback
+    try:
+        with open(rp, "rb"):
+            pass
+    except PermissionError:
+        raise HTTPException(403, "這個檔案讀不到（沒有權限或被其他程式鎖住）") from None
+    return resp
 
 
 def pending_cards(sid=None):
@@ -315,12 +458,31 @@ def pending(sid: str | None = None):
             "n_gone": sum(1 for c in cards if c["waiter_gone"]), "waiter_gone_s": WAITER_GONE_S}
 
 
+_HOME_LOCK = threading.Lock()
+_HOME_LAST = {}   # show_all -> (開始算的時間, 結果)
+
+
 @app.get("/api/home")
 def home(all: int = 0):
     """工作台（手機首頁）：每間房一張卡，附分段與徽章；順便帶清單橫幅要的 pending_perms，手機一趟拿完。
-    synced 是伺服器時間，手機拿它當「資料時間」，不跟手機時鐘混。"""
+    synced 是伺服器時間，手機拿它當「資料時間」，不跟手機時鐘混。
+    同時來好幾個只算一份（伺服器一慢，手機輪詢會疊成 6～8 個 /api/home 各算各的，越疊越慢）：一次只一個在算，
+    排隊的若發現上一份是「自己到了之後才開始算的」就直接拿——跟自己算一樣新。不用固定幾秒內重用：
+    手機按「沒事了」、封存、改名後馬上重抓首頁，固定窗口會把剛改的狀態蓋回舊的。"""
+    arrived = time.perf_counter()
+    with _HOME_LOCK:
+        hit = _HOME_LAST.get(bool(all))
+        if hit and hit[0] >= arrived:
+            return hit[1]
+        started = time.perf_counter()
+        out = _home_build(bool(all))
+        _HOME_LAST[bool(all)] = (started, out)
+    return out
+
+
+def _home_build(show_all):
     cards = pending_cards()
-    out = H.build(scan_rooms(show_all=bool(all)), cards, store.last_run_for, observed,
+    out = H.build(scan_rooms(show_all=show_all), cards, store.last_run_for, observed,
                   changes_for=_changes_summary, ack_for=store.ack_for)
     out["pending_perms"] = [c for c in cards if c.get("sid") and not c["waiter_gone"]]
     out["synced"] = time.time()
@@ -509,6 +671,8 @@ def changes_patch(slug: str, sid: str, src: str = "git", rel: str = "", path: st
             raise HTTPException(404, "本對話沒有改過這個檔")
         text = C.session_patch(e) or "（這次修改沒有留下差異塊，可能是整檔寫入）"
     else:
+        if root and not _is_drive_path(root):
+            raise HTTPException(400, "root 要是 X:\\ 開頭的完整路徑")   # _norm 會 resolve，UNC 要在那之前擋
         c, allowed = C.allowed_patch_targets(f, cwd)
         want = root or c["repo"]
         real = allowed.get((C._norm(want), rel)) if want else None
@@ -572,6 +736,10 @@ async def ask_open(body: AskBody):
     run = RUNS.get(body.run_id)
     if not run or run.done:
         raise HTTPException(404, "這個工作已經結束")
+    # 順手清舊的：開了一小時以上、而且答過或那個工作已經結束（state.sqlite 裡還在）
+    for k in [k for k, a in ASKS.items() if time.time() - a["created"] > 3600
+              and (a["answer"] is not None or getattr(RUNS.get(a["run_id"]), "done", True))]:
+        ASKS.pop(k, None)
     ask_id = uuid.uuid4().hex[:12]
     questions = body.tool_input.get("questions") or []
     ASKS[ask_id] = {"run_id": body.run_id, "questions": questions,
@@ -758,7 +926,8 @@ async def perm_poll(perm_id: str):
     p["last_poll"] = time.time()
     store.pending_touch(perm_id)
     for _ in range(40):
-        refresh_desktop_answer(p, pid=perm_id)
+        # 對帳要 glob＋讀 jsonl，丟執行緒做，不在事件迴圈上（事件迴圈被佔住時 /api/perm 等過 171 秒）
+        await asyncio.to_thread(refresh_desktop_answer, p, pid=perm_id)
         if p["answer"] is not None:
             if p.get("by") == "desktop":
                 # 桌面已經自己答了：叫 hook 安靜退出（不留意見），別拿對帳出來的 allow/deny 當答案送回去
@@ -806,7 +975,7 @@ class ObserveBody(BaseModel):
 
 
 @app.post("/api/observe")
-def observe_event(body: ObserveBody):
+async def observe_event(body: ObserveBody):   # 只動記憶體；async 也讓 observe() 在事件迴圈上標 future（不是執行緒安全的）
     """觀測 mod（mods/observer）的回報：回合開始/結束、手機直送的訊息抵達。純觀測，不改任何 run 的狀態；
     只在記憶體，重啟歸零。手機自己也打得到這個端點，但它最多只能把自己送的訊息標成已送達，沒有權限可拿。"""
     if body.kind not in OBS_KINDS:
@@ -827,7 +996,7 @@ def _attachable_run(sid):
 
 
 @app.get("/api/status")
-def status():
+async def status():   # 只讀記憶體：不排 threadpool 名額，名額被吃光時照樣拿得到
     running = {}
     for sid in list(BY_SESSION):
         run = _attachable_run(sid)
@@ -903,7 +1072,7 @@ async def _dispatch(body, text, mode, engine):
     else:
         if ENGINES[engine]["kind"] == "api":
             cwd = str(HOME)
-        elif not body.project or not Path(body.project).is_dir():
+        elif not _is_drive_path(body.project) or not Path(body.project).is_dir():   # UNC 不給 is_dir 碰（會對外連 SMB）
             raise HTTPException(400, "要先選一個專案資料夾")
         else:
             cwd = body.project
@@ -996,9 +1165,10 @@ async def stop_run(run_id: str):
         # API 引擎跑在 executor 裡，沒有可以殺的子行程
         return {"ok": False, "error": "這種對話停不下來，等它回完"}
     try:
-        r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(run.proc.pid)],
-                           capture_output=True, timeout=15,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+        # 丟執行緒：taskkill 最多等 15 秒，在事件迴圈上跑整台都跟著凍住
+        r = await asyncio.to_thread(subprocess.run, ["taskkill", "/F", "/T", "/PID", str(run.proc.pid)],
+                                    capture_output=True, timeout=15,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
         if r.returncode != 0:
             msg = (r.stderr or b"").decode("utf-8", "replace").strip()[:200]
             log.warning("taskkill rc=%s: %s", r.returncode, msg)

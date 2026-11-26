@@ -712,3 +712,169 @@ def test_desktop_child_sessions_sit_under_their_parent_in_both_lists(page, monke
     page.locator("#bottom-nav [data-tab='all']").click()
     expect(page.locator(".room-title")).to_have_text(["最新的", "中間的", "父", "父 (fork)", "孤兒"])
     expect(page.locator(".room-wrap.child .room-title")).to_have_text(["父 (fork)"])
+
+
+# ---------- 網路不穩：慢、斷、失敗都不能把畫面弄錯或把東西弄丟 ----------
+
+def sse(*events):
+    """伺服器事件流的原文：每則帶 id: 序號（跟 api.py 的 run_events 一樣）"""
+    import json
+    return "".join("id: %d\ndata: %s\n\n" % (i, json.dumps(ev, ensure_ascii=False)) for i, ev in events)
+
+
+def test_event_stream_reconnect_resumes_without_replaying(page):
+    """事件流斷線重接要從下一則接：以前一律從 0 重播，每斷一次，這輪的回覆與授權卡就重複一份。"""
+    starts, held = [], []
+    evs = [{"role": "assistant", "kind": "text", "text": "斷線前那句"},
+           {"kind": "perm", "perm_id": "pdup", "tool": "Bash", "detail": "ls"},
+           {"role": "assistant", "kind": "text", "text": "重接後那句"}]
+
+    def events(route):
+        # 跟真的伺服器一樣照 start 重播；第一條送到第 2 則就斷，第二條送完第 3 則又斷，之後的連線掛著不再斷
+        start = int(re.search(r"start=(\d+)", route.request.url).group(1))
+        starts.append(str(start))
+        if len(starts) > 2:
+            held.append(route)
+            return
+        upto = 2 if len(starts) == 1 else 3
+        route.fulfill(status=200, headers={"Content-Type": "text/event-stream"},
+                      body=sse(*[(i, evs[i]) for i in range(start, upto)]))
+
+    page.route("**/api/send", lambda route: route.fulfill(json={"run_id": "fakeR"}))
+    page.route("**/api/run/fakeR/events*", events)
+    page.route("**/api/status", lambda route: route.fulfill(
+        json={"running": {SID: {"run_id": "fakeR", "n_events": 3, "peer": False}}, "observed": {}}))
+    open_room(page)
+    page.locator("#input").fill("跑一下")
+    page.locator("#btn-send").click()
+    expect(page.locator("#messages .bubble", has_text="重接後那句")).to_have_count(1)
+    for _ in range(100):
+        if len(starts) >= 3:
+            break
+        page.wait_for_timeout(50)
+    expect(page.locator("#messages .bubble", has_text="斷線前那句")).to_have_count(1)
+    expect(page.locator(".perm-card[data-perm-id='pdup']")).to_have_count(1)
+    assert starts[:3] == ["0", "2", "3"]
+
+
+def test_event_stream_drop_with_status_unreachable_keeps_retrying(page):
+    """斷線後連 /api/status 也問不到（手機斷網幾秒）：不能直接收成「連線中斷」放棄，要顯示重連中、等網路回來接著看。"""
+    starts, held, status_calls = [], [], []
+
+    def events(route):
+        starts.append(re.search(r"start=(\d+)", route.request.url).group(1))
+        if len(starts) > 1:
+            held.append(route)
+            return
+        route.fulfill(status=200, headers={"Content-Type": "text/event-stream"},
+                      body=sse((0, {"role": "assistant", "kind": "text", "text": "斷線前那句"})))
+
+    def status(route):
+        status_calls.append(1)
+        if len(status_calls) <= 2:
+            route.abort("internetdisconnected")
+        else:
+            route.fulfill(json={"running": {SID: {"run_id": "fakeR", "n_events": 1, "peer": False}}, "observed": {}})
+
+    page.route("**/api/send", lambda route: route.fulfill(json={"run_id": "fakeR"}))
+    page.route("**/api/run/fakeR/events*", events)
+    page.route("**/api/status", status)
+    open_room(page)
+    page.locator("#input").fill("跑一下")
+    page.locator("#btn-send").click()
+    expect(page.locator("#chat-sub")).to_contain_text("連線中斷，重連中…")
+    for _ in range(200):   # 1.5 + 3 + 6 秒內會問到第三次
+        if len(starts) >= 2:
+            break
+        page.wait_for_timeout(50)
+    assert starts[:2] == ["0", "1"]
+    expect(page.locator("#chat-sub")).to_contain_text("Claude 工作中")
+    expect(page.locator("#messages .sys-note.err")).to_have_count(0)
+    assert page.evaluate("!!activeRun && activeRun.id === 'fakeR'")
+
+
+def test_slow_history_then_switch_room_does_not_show_old_room(page):
+    """慢網路下進 A 房、紀錄還沒回來就換到 B 房：A 的紀錄晚到也不能蓋掉 B 房的畫面。"""
+    held = []
+    page.route("**/api/history/%s/%s" % (SLUG, SID), lambda route: held.append(route))
+    page.route("**/api/history/*/fake-b-sid*", lambda route: route.fulfill(json={
+        "items": [{"role": "user", "kind": "text", "text": "B 房的話"}], "more": False, "size": 0}))
+    page.locator("#bottom-nav [data-tab='all']").click()
+    page.locator(".room").first.click()
+    for _ in range(50):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    assert held, "A 房的紀錄請求沒發出去"
+    expect(page.locator("#messages .sys-note.loading")).to_have_text("載入中…")
+    page.evaluate("openRoom({slug: '%s', sid: 'fake-b-sid', engine: 'claude', title: 'B 房', "
+                  "project: current.project, project_name: current.project_name})" % SLUG)
+    expect(page.locator("#messages .bubble", has_text="B 房的話")).to_have_count(1)
+    held[0].continue_()
+    page.wait_for_timeout(600)
+    expect(page.locator("#chat-title")).to_have_text("B 房")
+    expect(page.locator("#messages .bubble", has_text="B 房的話")).to_have_count(1)
+    expect(page.locator("#messages .bubble", has_text="最後一句")).to_have_count(0)
+
+
+def test_perm_card_post_failure_unlocks_and_can_retry(page, server):
+    """斷網時按「允許」：以前畫面先寫已允許、錯誤吞掉，伺服器沒收到，agent 一直等。沒送到就要能再按。"""
+    perm_id = httpx.post(server.url + "/api/perm", json={
+        "session_id": SID, "tool_name": "Bash", "event": "PermissionRequest",
+        "tool_input": {"command": "git push origin main"},
+    }, timeout=10).json()["perm_id"]
+    page.reload()
+    open_room(page)
+    card = page.locator(".perm-card[data-perm-id='%s']" % perm_id)
+    expect(card).to_be_visible()
+    page.route("**/api/perm/*/answer", lambda route: route.fulfill(status=500, json={"detail": "壞了"}))
+    card.locator(".perm-allow").click()
+    expect(card.locator(".card-status")).to_contain_text("沒送到，再按一次")
+    expect(card).not_to_have_class(re.compile(r"done"))
+    expect(card.locator(".perm-allow")).to_be_enabled()
+    assert P.PERMS[perm_id]["answer"] is None
+    page.unroute("**/api/perm/*/answer")
+    card.locator(".perm-allow").click()
+    expect(card).to_have_class(re.compile(r"done"))
+    expect(card.locator(".ask-note")).to_have_text("已允許")
+    assert wait_answer(perm_id)["answer"] == "allow"
+
+
+def test_send_failure_keeps_draft_and_resends_with_same_id(page):
+    """送出失敗：打好的字放回輸入框、那句泡泡標成沒送出；再按一次沿用同一個 client_msg_id（伺服器其實收到了也不會跑兩次）。"""
+    sent = []
+
+    def send(route):
+        sent.append(route.request.post_data_json)
+        if len(sent) == 1:
+            route.fulfill(status=500, json={"detail": "伺服器忙"})
+        else:
+            route.fulfill(json={"run_id": "fakeS"})
+
+    page.route("**/api/send", send)
+    page.route("**/api/run/fake*/events*", lambda route: route.fulfill(
+        status=200, headers={"Content-Type": "text/event-stream"}, body=""))
+    open_room(page)
+    page.locator("#input").fill("這句會先失敗")
+    page.locator("#btn-send").click()
+    expect(page.locator("#messages .msg.user.failed")).to_have_count(1)
+    expect(page.locator("#messages .msg.user.failed .msg-time")).to_contain_text("沒送出")
+    assert page.locator("#input").input_value() == "這句會先失敗"
+    page.locator("#btn-send").click()
+    page.wait_for_function("document.querySelectorAll('#messages .msg.user').length >= 2")
+    assert len(sent) == 2 and sent[0]["client_msg_id"] == sent[1]["client_msg_id"]
+    assert page.locator("#input").input_value() == ""
+
+
+def test_watch_poll_does_not_stack_while_previous_request_hangs(page):
+    """旁觀輪詢每 2.5 秒一次：上一個還沒回來就跳過，不然慢網路下請求一路疊，回來時同一段訊息畫兩次。"""
+    held = []
+    page.route("**/api/tail/**", lambda route: held.append(route))
+    open_room(page)
+    for _ in range(60):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    assert held, "旁觀輪詢沒開始"
+    page.wait_for_timeout(5600)   # 期間又到了兩次輪詢時間
+    assert len(held) == 1, "上一個請求沒回來就又發了：%d 個" % len(held)

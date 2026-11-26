@@ -77,3 +77,17 @@ def test_prune_drops_old_rows_only(monkeypatch):
     S.run_open("new", "s", "slug", "C:/x", "claude")
     S.prune(days=7)
     assert S.events_for("old") == [] and S.last_run_for("s")["run_id"] == "new"
+
+
+def test_prune_also_drops_old_test_runs_and_acks_and_test_runs_has_a_sid_index():
+    old = time.time() - 10 * 86400
+    S.test_seen("t-old", "s", old, None)
+    S._q("UPDATE test_runs SET seen=? WHERE tool_use_id='t-old'", (old,))
+    S.test_seen("t-new", "s", time.time(), None)
+    S.ack_put("s-old", old)
+    S.ack_put("s-new", time.time())
+    S.prune(days=7)
+    assert list(S.test_fingerprints("s")) == ["t-new"]
+    assert S.ack_for("s-old") is None and S.ack_for("s-new") is not None
+    plan = " ".join(str(r) for r in S._q("EXPLAIN QUERY PLAN SELECT tool_use_id FROM test_runs WHERE sid=?", ("s",)))
+    assert "test_runs_sid" in plan   # 每次首頁、每間房都按 sid 查

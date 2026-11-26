@@ -119,8 +119,26 @@ function linkifyFiles(html) {
   }).join("");
 }
 
+/* opts.timeout：毫秒，預設 15 秒，0＝不設。手機走 Tailscale 常卡住不回，沒逾時的話輪詢會一直疊上去；
+   本來就久的（送出）由呼叫端給長一點。AbortSignal.timeout 是 iOS 16+，更舊的就不設逾時。 */
+let authRedirected = false;
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  opts = Object.assign({}, opts);
+  const ms = opts.timeout === undefined ? 15000 : opts.timeout;
+  delete opts.timeout;
+  if (ms && !opts.signal && AbortSignal.timeout) opts.signal = AbortSignal.timeout(ms);
+  let r;
+  try {
+    r = await fetch(path, opts);
+  } catch (e) {
+    if (e.name === "TimeoutError" || e.name === "AbortError") throw new Error("連線逾時");
+    throw e;
+  }
+  // 設了通行碼、登入過期：伺服器回 401 → 去登入頁（只跳一次，免得一堆輪詢同時 replace）
+  if (r.status === 401) {
+    if (!authRedirected) { authRedirected = true; location.replace("/login"); }
+    throw new Error("需要重新輸入通行碼");
+  }
   if (!r.ok) {
     let msg = "HTTP " + r.status;
     try { msg = (await r.json()).detail || msg; } catch (e) { /* ignore */ }

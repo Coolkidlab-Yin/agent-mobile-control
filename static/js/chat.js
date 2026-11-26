@@ -18,6 +18,7 @@ function setCtx(c) {
 let watchTimer = null;
 let watchOffset = 0;
 let watchBusy = false;
+let watchTick = null;   // 目前這輪旁觀的 tick：回前景時只跑一次它，不整份重載歷史
 
 function applyTailItems(items) {
   for (const it of items) {
@@ -38,7 +39,7 @@ function applyTailItems(items) {
 }
 
 function stopWatch() {
-  if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = null; watchTick = null; }
   if (watchBusy) { watchBusy = false; hideTyping(); if (current) setSub(""); }
 }
 
@@ -54,31 +55,40 @@ function startWatch() {
   if (!current || !current.sid || !current.slug || activeRun) return;
   if ((current.engine || "claude") !== "claude") return;
   const sid = current.sid;
+  let timer = null;
+  let inFlight = false;   // 上一次還沒回來就跳過：慢網路下每 2.5 秒疊一個，回來時同一段訊息會畫兩次
+  // 這輪旁觀已經被換掉（換房、關房、重新開始旁觀）就別再動畫面
+  const stale = () => watchTimer !== timer || !current || current.sid !== sid || activeRun;
   const tick = async () => {
-    if (!current || current.sid !== sid || activeRun || document.hidden) return;
-    let d;
+    if (inFlight || stale() || document.hidden) return;
+    inFlight = true;
     try {
-      d = await api("/api/tail/" + current.slug + "/" + sid + "?offset=" + watchOffset);
-    } catch (e) { return; }
-    if (!current || current.sid !== sid || activeRun) return;
-    showPendingPerms(d);   // 要交給事件流之前先放：事件流從 n_events 接起，中間送出的卡不會重播
-    if (d.running) {
-      // 手機這邊起的工作（例如背景重連）→ 交給事件流
-      const st = await api("/api/status").catch(() => null);
-      const info = st && st.running[sid];
-      if (info) { attachRun(info.run_id, info.n_events, true, info.peer); return; }
-    }
-    watchOffset = d.offset;
-    if (d.items && d.items.length) applyTailItems(d.items);
-    if (d.busy !== watchBusy) {
-      watchBusy = d.busy;
-      if (d.busy) { setSub("桌面工作中…"); showTyping(); scrollBottom(); }
-      else { hideTyping(); setSub(""); }
-    } else if (d.busy && d.items && d.items.length) {
-      showTyping(); scrollBottom();
-    }
+      let d;
+      try {
+        d = await api("/api/tail/" + current.slug + "/" + sid + "?offset=" + watchOffset);
+      } catch (e) { return; }
+      if (stale()) return;
+      showPendingPerms(d);   // 要交給事件流之前先放：事件流從 n_events 接起，中間送出的卡不會重播
+      if (d.running) {
+        // 手機這邊起的工作（例如背景重連）→ 交給事件流
+        const st = await api("/api/status").catch(() => null);
+        if (stale()) return;
+        const info = st && st.running[sid];
+        if (info) { attachRun(info.run_id, info.n_events, true, info.peer); return; }
+      }
+      watchOffset = d.offset;
+      if (d.items && d.items.length) applyTailItems(d.items);
+      if (d.busy !== watchBusy) {
+        watchBusy = d.busy;
+        if (d.busy) { setSub("桌面工作中…"); showTyping(); scrollBottom(); }
+        else { hideTyping(); setSub(""); }
+      } else if (d.busy && d.items && d.items.length) {
+        showTyping(); scrollBottom();
+      }
+    } finally { inFlight = false; }
   };
-  watchTimer = setInterval(tick, 2500);
+  timer = watchTimer = setInterval(tick, 2500);
+  watchTick = tick;
   tick();
 }
 
@@ -123,21 +133,30 @@ function openRoom(room, fromPop) {
   stickBottom = true;
   startBgPoll();
   if (room.sid) {
+    msgsEl.innerHTML = '<div class="sys-note loading">載入中…</div>';
+    const opened = current;
     loadHistory().then((data) => {
+      if (!data) return;   // 讀的時候已經換房，新房自己會接
       // 若這個房間有背景工作進行中 → 接上事件流；否則旁觀桌面那邊的進度
       // （run 資訊由 history 一起帶回，省掉一趟 /api/status——手機常在慢連線上）
-      const info = data && data.run;
+      const info = data.run;
       // 先把已經在等的卡片放上來：接即時連線是從 n_events 之後開始，早先送出的卡不會再來一次
-      if (data) showPendingPerms(data);
+      showPendingPerms(data);
       // 上一輪在伺服器重啟時中斷：紀錄只到那裡，結果不明——說一聲，不然看起來像它自己停了
-      const lr = data && data.last_run;
+      const lr = data.last_run;
       if (lr && lr.status === "unknown" && !info) {
         const t = lr.ended ? new Date(lr.ended * 1000).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" }) : "";
         sysNote("伺服器在上一輪進行中重啟" + (t ? "（" + t + "）" : "") + "，之後的過程沒有紀錄，結果不明", true);
       }
       if (info) attachRun(info.run_id, info.n_events, true, info.peer);
       else startWatch();
-    }).catch(() => startWatch());
+    }).catch((e) => {
+      if (current !== opened) return;
+      const ld = msgsEl.querySelector(".sys-note.loading");
+      if (ld) ld.remove();
+      sysNote("讀不到紀錄：" + e.message, true);
+      startWatch();
+    });
   } else {
     msgsEl.innerHTML = '<div class="sys-note">新聊天室（' + esc(room.project_name) + '）— 送出第一句就開始</div>';
   }
@@ -179,11 +198,14 @@ function setSub(state) {
 }
 
 /* ---------- 歷史訊息 ---------- */
+/* 回 null＝讀的時候已經換房（慢網路下快速換房，B 房顯示 A 房對話），呼叫端就此打住 */
 async function loadHistory(before) {
-  if (!current || !current.sid) return;
+  if (!current || !current.sid) return null;
+  const room = current;
   const url = "/api/history/" + current.slug + "/" + current.sid +
     (before != null ? "?before=" + before : "");
   const data = await api(url);
+  if (current !== room) return null;
   if (before == null && data.context) setCtx(data.context);
   if (before == null && typeof data.size === "number") watchOffset = data.size;
   const frag = document.createDocumentFragment();
@@ -191,7 +213,7 @@ async function loadHistory(before) {
     const btn = document.createElement("div");
     btn.className = "load-more";
     btn.textContent = "載入更早的訊息";
-    btn.onclick = () => { btn.remove(); loadHistory(data.oldest); };
+    btn.onclick = () => { btn.remove(); loadHistory(data.oldest).catch(() => { if (current === room) msgsEl.prepend(btn); }); };
     frag.appendChild(btn);
   }
   for (const it of data.items) frag.appendChild(renderItem(it));
@@ -277,7 +299,8 @@ async function codexTakeover(reset) {
   if (!from || !from.sid || !from.slug) return;
   let data;
   try { data = await api("/api/history/" + from.slug + "/" + from.sid + "?limit=60"); }
-  catch (e) { sysNote("讀不到這個對話的紀錄：" + e.message, true); return; }
+  catch (e) { if (current === from) sysNote("讀不到這個對話的紀錄：" + e.message, true); return; }
+  if (current !== from) return;   // 等紀錄時已經換房：別把別的房間換成 Codex
   // 從最新往回收文字訊息，總長 12000 字內；工具呼叫與額度錯誤本身不帶
   const picked = [];
   let budget = 12000;
@@ -342,7 +365,9 @@ msgsEl.addEventListener("scroll", () => {
   stickBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 80;
   $("#jump-bottom").classList.toggle("hidden", stickBottom);
 });
-$("#jump-bottom").onclick = () => { stickBottom = true; scrollBottom(true); $("#jump-bottom").classList.add("hidden"); };
+// 圖片晚到才撐高訊息區（agent 回截圖）：本來就在底部的才跟著捲，正在往上看的不拉下來。load 不冒泡，要用捕獲階段
+msgsEl.addEventListener("load", () => scrollBottom(), true);
+$("#jump-bottom").onclick =() => { stickBottom = true; scrollBottom(true); $("#jump-bottom").classList.add("hidden"); };
 
 /* ---------- 打字中指示 ---------- */
 function showTyping() {
@@ -371,7 +396,7 @@ function renderAttachStrip() {
     el.innerHTML = (isImagePath(a.name) ? '<img src="' + a.url + '">'
       : '<div class="doc">' + icon("doc") + '<span>' + esc((a.name || "").split(".").pop().toUpperCase()) + "</span></div>") +
       '<div class="rm">✕</div>';
-    el.querySelector(".rm").onclick = () => { attachments.splice(i, 1); renderAttachStrip(); };
+    el.querySelector(".rm").onclick = () => { URL.revokeObjectURL(a.url); attachments.splice(i, 1); renderAttachStrip(); };
     strip.appendChild(el);
   });
 }
@@ -391,6 +416,7 @@ $("#file-input").addEventListener("change", async (e) => {
       item.path = d.path;
       item.uploading = false;
     } catch (err) {
+      URL.revokeObjectURL(item.url);
       attachments = attachments.filter((x) => x !== item);
       sysNote("上傳失敗：" + err.message, true);
     }
@@ -422,6 +448,7 @@ async function sendMsg() {
     const lines = paths.map((p) => (isImagePath(p) ? "[手機傳圖，請用 Read 工具查看: " : "[手機傳檔，請用 Read 工具讀取: ") + p + "]");
     text = (text ? text + "\n\n" : "") + lines.join("\n");
   }
+  const draft = { text: inputEl.value, attachments };   // 送不出去時還原用
   attachments = [];
   renderAttachStrip();
   inputEl.value = "";
@@ -447,15 +474,31 @@ async function sendMsg() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      timeout: 60000,   // 直送桌面要等桌面收下，比一般請求久
     });
     lastSend = null;
+    for (const a of draft.attachments) URL.revokeObjectURL(a.url);
     // 等回應時切到別的房：工作照跑，回原房時開房會自己接上；在這裡接，原房的事件流會畫進新房
     if (current !== room) return;
     if (r.dedup) sysNote("這句剛才已經送出過，接回同一個工作");
     if (interrupting && activeRun && r.run_id === activeRun.id) return; // 插話：同一條事件流繼續看
     attachRun(r.run_id, 0, false, r.peer);
   } catch (e) {
-    if (current === room) hideTyping();
+    // 打好的字和附件不能丟：放回輸入框（已經打了新的字就不蓋掉）；已換房就收進那間的草稿。
+    // 再按送出時內容一樣 → sendId 沿用同一個 client_msg_id，伺服器其實收到了也不會跑第二次
+    el.classList.add("failed");
+    el.querySelector(".msg-time").textContent += " · 沒送出";
+    if (current === room) {
+      hideTyping();
+      if (!inputEl.value.trim() && !attachments.length) {
+        inputEl.value = draft.text;
+        attachments = draft.attachments;
+        renderAttachStrip();
+        autoGrow();
+      }
+    } else if (!drafts[draftKey(room)]) {
+      drafts[draftKey(room)] = draft;
+    }
     sysNote((current === room ? "" : "「" + (room.title || "上一個對話") + "」") + "送不出去：" + e.message, true);
   }
 }
@@ -464,7 +507,8 @@ function attachRun(runId, from, isReattach, peer) {
   stopWatch();
   detachRun(true);
   const es = new EventSource("/api/run/" + runId + "/events?start=" + (from || 0));
-  activeRun = { id: runId, es, peer: !!peer };
+  // next：下一則要收的事件序號。斷線重接從這裡接，不從 0 重播（以前每斷一次，整輪回覆與卡片就重複一份）
+  activeRun = { id: runId, es, peer: !!peer, next: from || 0 };
   setSub(peer ? "桌面工作中…（可直接打字插話）" : "Claude 工作中…");
   // 直送桌面的工作：停止＝打斷桌面的動作；輸入框保持可用，送出＝打斷並插話
   $("#btn-stop").textContent = peer ? "打斷" : "■";
@@ -473,6 +517,7 @@ function attachRun(runId, from, isReattach, peer) {
   if (isReattach) showTyping();
 
   es.onmessage = (ev) => {
+    if (ev.lastEventId !== "" && activeRun && activeRun.es === es) activeRun.next = Number(ev.lastEventId) + 1;   // 伺服器每則帶 id: 序號
     let it;
     try { it = JSON.parse(ev.data); } catch (e) { return; }
     if (it.kind === "init") {
@@ -529,18 +574,32 @@ function attachRun(runId, from, isReattach, peer) {
   };
   es.onerror = () => {
     // 連線斷了：工作若還在跑，稍後重連；不在了就收尾
-    if (!activeRun || activeRun.id !== runId) return;
+    if (!activeRun || activeRun.es !== es) return;
     es.close();
-    setTimeout(async () => {
-      if (!activeRun || activeRun.id !== runId) return;
-      try {
-        const st = await api("/api/status");
-        const still = current && current.sid && st.running[current.sid];
-        if (still && still.run_id === runId) attachRun(runId, 0, true, still.peer);
-        else finishRun({ ok: true });
-      } catch (e) { finishRun({ ok: false, error: "連線中斷" }); }
-    }, 1500);
+    retryRun(es, 1500);
   };
+}
+
+/* 事件流斷了之後：問伺服器這個工作還在不在。問不到（手機斷網、Tailscale 重連中）就拉長間隔一直問（1.5→3→6 秒，之後每 6 秒），
+   工作真的不在了才收尾。以前斷幾秒就收成「連線中斷」，之後畫面不再更新、桌機其實還在跑。 */
+function retryRun(es, wait) {
+  setTimeout(async () => {
+    const live = () => activeRun && activeRun.es === es;   // 期間換房、回前景重接過，就交給新的那條
+    if (!live()) return;
+    let st;
+    try { st = await api("/api/status"); }
+    catch (e) {
+      if (!live()) return;
+      setSub("連線中斷，重連中…");
+      retryRun(es, Math.min(wait * 2, 6000));
+      return;
+    }
+    if (!live()) return;
+    // 用 run_id 找：新對話收到 init 之前還沒有 sid
+    const still = Object.values(st.running).find((r) => r.run_id === activeRun.id);
+    if (still) attachRun(activeRun.id, activeRun.next, true, still.peer);
+    else finishRun({ ok: true });
+  }, wait);
 }
 
 function detachRun(keepUI) {
@@ -562,19 +621,22 @@ async function finishRun(doneEv) {
   const quota = doneEv.error && !msgsEl.querySelector(".quota-go") ? quotaButton(doneEv.error) : null;
   if (quota) { msgsEl.appendChild(quota); scrollBottom(); }
   if (!current) return;
+  const room = current;
   if (doneEv.sid && !current.sid) current.sid = doneEv.sid;
   // 用檔案裡的正式紀錄取代串流畫面（順便補時間戳）
+  // 首頁清單只有新對話要查 slug 時才抓；其他情況人在房裡看不到首頁，關房時會抓
   if (wasNew || !current.slug) {
     await loadRooms(true);
+    if (current !== room) return;
     const found = rooms.find((r) => r.sid === current.sid);
     if (found) { current.slug = found.slug; $("#chat-title").textContent = found.title; }
   }
   if (current.slug && current.sid) {
     setTimeout(() => {
-      if (current && !activeRun) loadHistory().then(() => startWatch()).catch(() => {});
+      // 重載失敗也要讓旁觀接手，不然這間從此不再更新
+      if (current === room && !activeRun) loadHistory().then((d) => { if (d) startWatch(); }).catch(() => startWatch());
     }, 400);
   }
-  loadRooms(true);
 }
 
 function sysNote(text, isErr) {
@@ -590,7 +652,7 @@ $("#btn-stop").onclick = async () => {
   if (!activeRun) return;
   const peer = activeRun.peer;
   try {
-    const r = await api("/api/run/" + activeRun.id + "/stop", { method: "POST" });
+    const r = await api("/api/run/" + activeRun.id + "/stop", { method: "POST", timeout: 30000 });   // 直送桌面要等桌面打斷
     if (!peer) sysNote("已請它停下");
     else if (r && r.ok === false) sysNote(r.error || "打斷失敗", true);
   } catch (e) { sysNote("停不下來：" + e.message, true); }

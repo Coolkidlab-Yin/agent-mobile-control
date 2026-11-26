@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
   fingerprint TEXT,                -- 伺服器看到這筆測試落地時，本對話改過的檔案當下的內容指紋（JSON）；晚看到的為 NULL
   seen        REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS test_runs_sid ON test_runs(sid);
 CREATE TABLE IF NOT EXISTS acks (
   sid  TEXT PRIMARY KEY,           -- 工作台「沒事了」：這間房到 upto 這個時間為止的「等你回話」已知悉；之後有新回覆會再出現
   upto REAL NOT NULL,
@@ -230,3 +231,7 @@ def prune(days=7):
     _q("DELETE FROM runs WHERE started<?", (cut,))
     _q("DELETE FROM pending WHERE created<?", (cut,))
     _q("DELETE FROM messages WHERE created<?", (cut,))
+    # 七天前看到的測試：太晚的本來就不記指紋，刪了下次看到只會記成「沒有指紋」
+    _q("DELETE FROM test_runs WHERE seen<?", (cut,))
+    # 按到七天前的「沒事了」：最後一句比七天還舊的房本來就不列「等你回話」（home.NEXT_WINDOW），這筆已經用不到
+    _q("DELETE FROM acks WHERE upto<?", (cut,))

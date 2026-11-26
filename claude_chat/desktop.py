@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -46,15 +47,19 @@ def desktop_gens():
     return _gens["data"]
 
 
+_gens_lock = threading.Lock()   # 啟動暖機時好幾條執行緒同時讀登錄：不排隊會搶同一個 .tmp，改名報 WinError 32
+
+
 def _remember_gens(reg):
-    g = desktop_gens()
-    new = {cli: e["local_id"] for cli, e in reg.items() if g.get(cli) != e["local_id"]}
-    if not new:
-        return
-    g.update(new)
-    tmp = GENS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(g), "utf-8")
-    os.replace(tmp, GENS_FILE)
+    with _gens_lock:
+        g = desktop_gens()
+        new = {cli: e["local_id"] for cli, e in reg.items() if g.get(cli) != e["local_id"]}
+        if not new:
+            return
+        g.update(new)
+        tmp = GENS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(g), "utf-8")
+        os.replace(tmp, GENS_FILE)
 
 
 def desktop_registry():

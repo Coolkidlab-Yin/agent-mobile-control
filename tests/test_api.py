@@ -48,7 +48,7 @@ def test_auth_token_guards_non_local_clients(monkeypatch):
     c = TestClient(A.app)   # client host 是 "testclient"，不算本機
     assert c.get("/api/health").status_code == 401
     assert c.get("/api/health", headers={"x-auth-token": "s3cret"}).status_code == 200
-    assert c.get("/api/health?token=s3cret").status_code == 200
+    assert c.get("/api/health?token=s3cret").status_code == 401   # 機密不進網址：查詢參數這條路拿掉了
 
 
 def test_file_endpoint_enforces_roots_and_downloads_active_content(client, tmp_path, monkeypatch):
@@ -173,3 +173,155 @@ def test_perm_poll_tells_hook_to_quit_once_desktop_answered(client, tmp_path, mo
         assert [p["perm_id"] for p in P.pending_perms(sid, answered=True)] == ["p9"]
     finally:
         P.PERMS.clear()
+
+
+def test_concurrent_home_requests_share_one_computation_but_never_get_stale_data(monkeypatch):
+    """伺服器一慢，手機輪詢疊成 6～8 個 /api/home 各算各的。同時來的要共用；之後來的（例如按了「沒事了」再重抓）要重算。"""
+    import threading
+    import time as _t
+    calls = []
+
+    def slow_build(show_all):
+        calls.append(show_all)
+        _t.sleep(0.3)
+        return {"n": len(calls)}
+    monkeypatch.setattr(A, "_HOME_LAST", {})
+    monkeypatch.setattr(A, "_home_build", slow_build)
+    outs = []
+    ths = [threading.Thread(target=lambda: outs.append(A.home())) for _ in range(8)]
+    for t in ths:
+        t.start()
+        _t.sleep(0.01)
+    for t in ths:
+        t.join()
+    assert len(outs) == 8 and len(calls) <= 2   # 第一個在算時排隊的七個，最多再算一份大家共用
+    n = len(calls)
+    A.home()
+    assert len(calls) == n + 1   # 循序來的照樣重算，不拿舊的
+    A.home(all=1)
+    assert calls[-1] is True     # all=1 跟預設是不同結果，不混用
+
+
+
+def test_long_polls_are_not_logged_as_slow_until_25s(client, monkeypatch, caplog):
+    """hook 的長輪詢本來就等約 20 秒：本機請求超過 1 秒就記的規則不套在 GET /api/perm/{id}、/api/ask/{id}。"""
+    import itertools
+    import logging
+    caplog.set_level(logging.INFO, logger="claude-chat")
+    monkeypatch.setattr(A, "LOCAL_CLIENTS", ("testclient",))
+    clock = itertools.count(0, 2.0)   # 每量一次就過 2 秒
+    monkeypatch.setattr(A.time, "perf_counter", lambda: next(clock))
+    client.get("/api/perm/nope")
+    client.get("/api/ask/nope")
+    assert not [r for r in caplog.records if r.getMessage().startswith("req ")]
+    client.get("/api/health")
+    assert [r for r in caplog.records if "/api/health" in r.getMessage()]
+
+
+def test_old_finished_asks_and_stale_observations_are_dropped(client, monkeypatch):
+    """ASKS（api）與 OBS（peer）只在記憶體、以前永不清。答完或工作結束一小時以上的提問、一天沒動靜的觀測要清掉。"""
+    import time as _t
+
+    from claude_chat import peer as PEER
+    from claude_chat.runs import Run
+    run = Run("r-live", "slug", "s1", "C:/x")
+    monkeypatch.setitem(A.RUNS, "r-live", run)
+    old = _t.time() - 7200
+    monkeypatch.setattr(A, "ASKS", {
+        "answered-old": {"run_id": "r-live", "questions": [], "answer": {"skipped": True}, "created": old},
+        "run-gone-old": {"run_id": "r-gone", "questions": [], "answer": None, "created": old},
+        "open-old": {"run_id": "r-live", "questions": [], "answer": None, "created": old},   # 還在等：留著
+        "answered-new": {"run_id": "r-live", "questions": [], "answer": {}, "created": _t.time()},
+    })
+    r = client.post("/api/ask", json={"run_id": "r-live", "tool_input": {"questions": []}})
+    assert r.status_code == 200
+    assert set(A.ASKS) == {"open-old", "answered-new", r.json()["ask_id"]}
+    now = _t.time()
+    monkeypatch.setattr(PEER, "OBS", {"s%d" % i: {"last": now - 2 * 86400} for i in range(501)})
+    PEER.OBS["fresh"] = {"executing": True, "last": now - 60}
+    PEER.observe("s-new", "turn.start", ts=now)
+    assert set(PEER.OBS) == {"fresh", "s-new"}
+
+
+# ---------- 會動資料的端點（D5）：路徑全指到 tmp，子行程全換假的 ----------
+
+def _no_loop():
+    """在事件迴圈的執行緒上叫會回 False：用來確認阻塞呼叫被丟到執行緒去了。"""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+        return False
+    except RuntimeError:
+        return True
+
+
+def test_stop_run_kills_the_process_tree_off_the_event_loop_and_waits_for_exit(client, monkeypatch):
+    from claude_chat.runs import Run
+    calls = []
+
+    class FakeProc:
+        pid = 424242
+
+        async def wait(self):
+            return 0
+
+    def fake_run(cmd, **kw):   # 絕不能跑真的 taskkill
+        calls.append((cmd, _no_loop()))
+        return type("R", (), {"returncode": 0, "stderr": b""})()
+    monkeypatch.setattr(A.subprocess, "run", fake_run)
+    run = Run("r-stop", "slug", "s1", "C:/x")
+    run.proc = FakeProc()
+    monkeypatch.setitem(A.RUNS, "r-stop", run)
+    assert client.post("/api/run/r-stop/stop").json() == {"ok": True}
+    assert calls == [(["taskkill", "/F", "/T", "/PID", "424242"], True)]   # True＝不在事件迴圈上（taskkill 最多等 15 秒）
+    assert client.post("/api/run/nope/stop").json()["ok"] is False
+
+
+def test_perm_poll_reconciles_off_the_event_loop(client, monkeypatch):
+    from claude_chat import perm as P
+    seen = []
+
+    def fake_refresh(p, now=None, pid=None):
+        seen.append(_no_loop())
+        p["answer"], p["by"] = "allow", "phone"
+    monkeypatch.setattr(A, "refresh_desktop_answer", fake_refresh)
+    monkeypatch.setitem(P.PERMS, "pp1", {"run_id": None, "sid": "s1", "tool": "Bash", "answer": None, "created": 0})
+    assert client.get("/api/perm/pp1").json()["decision"] == "allow"
+    assert seen == [True]
+
+
+def test_upload_writes_only_into_the_upload_dir_and_cleans_up_rejects(client, monkeypatch, tmp_path):
+    up = tmp_path / "uploads"
+    monkeypatch.setattr(A, "UPLOAD_DIR", up)
+    png = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+    d = client.post("/api/upload", files={"file": ("shot.png", png, "image/png")}).json()
+    saved = up / d["name"]
+    assert d["path"] == str(saved) and saved.read_bytes() == png and d["size"] == len(png)
+    r = client.post("/api/upload", files={"file": ("fake.png", b"not a png at all", "image/png")})
+    assert r.status_code == 400 and list(up.iterdir()) == [saved]   # 內容不是圖：寫到一半的檔要刪掉
+    assert client.post("/api/upload", files={"file": ("x.exe", png, "application/octet-stream")}).status_code == 400
+    assert list(up.iterdir()) == [saved]
+
+
+def test_room_delete_moves_only_that_transcript_to_trash(client, monkeypatch, tmp_path):
+    from claude_chat import rooms as R
+    proj, trash = tmp_path / "projects", tmp_path / "trash"
+    monkeypatch.setattr(R, "PROJECTS_DIR", proj)
+    monkeypatch.setattr(A, "TRASH_DIR", trash)
+    overlay = {"s-del": "archived", "s-keep": "archived"}
+    saved = []
+    monkeypatch.setattr(A, "load_overlay", lambda: overlay)
+    monkeypatch.setattr(A, "save_overlay", lambda d: saved.append(dict(d)))   # 不寫正式的 web-archive.json
+    victim = proj / "slug" / "s-del.jsonl"
+    keep = proj / "slug" / "s-keep.jsonl"
+    other = proj / "other" / "s-del.jsonl"   # 別的專案同名的檔不能被搬
+    for f in (victim, keep, other):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{"type":"user"}\n', "utf-8")
+    d = client.post("/api/room/slug/s-del/delete").json()
+    assert d["ok"] is True and d["trash"] == str(trash / "slug__s-del.jsonl")
+    assert not victim.exists() and keep.exists() and other.exists()
+    assert (trash / "slug__s-del.jsonl").read_text("utf-8") == '{"type":"user"}\n'
+    assert saved == [{"s-keep": "archived"}]
+    monkeypatch.setitem(A.BY_SESSION, "s-keep", "r1")
+    assert client.post("/api/room/slug/s-keep/delete").status_code == 409 and keep.exists()   # 還在跑的不准刪

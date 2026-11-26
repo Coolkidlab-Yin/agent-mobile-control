@@ -52,3 +52,92 @@ def test_listener_closed_by_proactor_is_reopened(monkeypatch):
         await asyncio.wait_for(serve, 5)
 
     asyncio.run(scenario())
+
+
+def test_watchdog_logs_all_stacks_once_per_stall_and_again_after_recovery(monkeypatch, caplog):
+    """卡住時查不出誰起的頭：事件迴圈超過 STALL_S 秒沒心跳就把所有執行緒的 stack 寫進 log，同一次停頓只記一次。"""
+    import logging
+    import time
+    caplog.set_level(logging.INFO, logger="claude-chat")
+    monkeypatch.setitem(S._beat, "stalled", 0.0)
+    now = time.monotonic()
+    monkeypatch.setitem(S._beat, "t", now - 1)
+    assert S.check_stall(now) is False and not caplog.records
+    monkeypatch.setitem(S._beat, "t", now - 5)
+    assert S.check_stall(now) is True
+    msg = caplog.records[-1].getMessage()
+    assert "5.0 秒" in msg and "test_watchdog_logs_all_stacks" in msg and "MainThread" in msg   # 帶得出是哪段程式卡住
+    assert S.check_stall(now + 1) is False and len(caplog.records) == 1   # 還在停：不洗版
+    monkeypatch.setitem(S._beat, "t", now + 2)
+    assert S.check_stall(now + 2) is False and "恢復" in caplog.records[-1].getMessage()
+    monkeypatch.setitem(S._beat, "t", now - 10)
+    assert S.check_stall(now) is True   # 恢復後的下一次停頓再記
+
+
+def test_loop_exception_handler_drops_connection_resets_only(monkeypatch):
+    seen = []
+
+    class Loop:
+        def default_exception_handler(self, ctx):
+            seen.append(ctx)
+    S._loop_exception(Loop(), {"exception": ConnectionResetError(10054, "遠端主機已強制關閉一個現存的連線")})
+    assert seen == []
+    S._loop_exception(Loop(), {"exception": ValueError("真的錯")})
+    S._loop_exception(Loop(), {"message": "沒有 exception 的情況"})
+    assert len(seen) == 2
+
+
+def test_log_rotates_past_5mb_while_stderr_file_is_open(tmp_path):
+    """stdout/stderr 改接 stderr.log 後，主 log 才能在 Windows 上改名輪替（同檔另一個 handle 開著會 WinError 32）。"""
+    import logging
+    log_file = tmp_path / "server.log"
+    errs = open(tmp_path / "stderr.log", "a", encoding="utf-8")   # 跟 main() 一樣：pythonw 的 stdout/stderr 開著
+    h = S._log_handler(log_file)
+    failed = []
+    h.handleError = lambda record: failed.append(record)   # 輪替失敗時 logging 只會呼叫這個、不丟例外
+    lg = logging.getLogger("rotate-test")
+    lg.propagate = False
+    lg.addHandler(h)
+    try:
+        line = "x" * 1000
+        for _ in range(6 * 1024):
+            lg.warning(line)
+    finally:
+        lg.removeHandler(h)
+        h.close()
+        errs.close()
+    assert not failed
+    assert (tmp_path / "server.log.1").exists() and log_file.stat().st_size < S.LOG_MAX_BYTES
+
+
+def test_already_running_sees_a_listener_and_main_exits_before_startup(monkeypatch, tmp_path):
+    """排程每 10 分鐘起一次：正牌在聽就安靜退出，不能跑到啟動程序（會把正牌的 run 標成結果不明）。"""
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    port = srv.getsockname()[1]
+    monkeypatch.setattr(S, "PORT", port)
+    assert S._already_running() is True
+    monkeypatch.setattr(S, "LOG_FILE", tmp_path / "logs" / "server.log")
+    monkeypatch.setattr(S.asyncio, "run", lambda *a: (_ for _ in ()).throw(AssertionError("不該啟動")))
+    monkeypatch.setattr(S.asyncio, "set_event_loop_policy", lambda *a: None)
+    assert S.main() is None
+    srv.close()
+    assert S._already_running() is False
+
+
+def test_startup_runs_once_when_bound_to_two_addresses(monkeypatch, tmp_path):
+    """bind_tailscale 開著時有兩個位址：啟動程序只由第一個跑，不然桌面通道登記兩次、首頁暖機做兩遍。"""
+    seen = []
+
+    async def fake_serve(host, lifespan="auto"):
+        seen.append((host, lifespan))
+    monkeypatch.setattr(S, "LOG_FILE", tmp_path / "logs" / "server.log")
+    monkeypatch.setattr(S, "_already_running", lambda: False)
+    monkeypatch.setattr(S, "bind_hosts", lambda: ["127.0.0.1", "100.64.0.1"])
+    monkeypatch.setattr(S, "_serve", fake_serve)
+    monkeypatch.setattr(S, "_watchdog", lambda: None)
+    monkeypatch.setattr(S.asyncio, "set_event_loop_policy", lambda *a: None)
+    S.main()
+    assert seen == [("127.0.0.1", "auto"), ("100.64.0.1", "off")]

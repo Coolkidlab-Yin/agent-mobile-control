@@ -35,14 +35,20 @@ function renderAuthBanner(msg) {
   bar.innerHTML = icon("alert") + esc(msg);
 }
 
+let homeLast = "";     // 上次 /api/home 的內容（去掉每次都變的 synced）：一模一樣就不重畫，左滑露出的按鈕、開著的下拉選單不被打斷
+let homeLoading = 0;  // 進行中的請求數：25 秒輪詢看到還有在跑就跳過，慢網路下不疊請求
 async function loadRooms(silent) {
   // /api/home 一趟帶回：清單用的 room 欄位＋工作台用的分段與徽章＋橫幅用的 pending_perms
+  homeLoading++;
   try {
     const data = await api("/api/home" + (showAll() ? "?all=1" : ""));
-    rooms = data.cards;
-    pendingPerms = data.pending_perms || [];
     homeSynced = Date.now();
     homeFailed = "";
+    const same = JSON.stringify(Object.assign({}, data, { synced: 0 }));
+    if (same === homeLast) { renderConn(); return; }
+    homeLast = same;
+    rooms = data.cards;
+    pendingPerms = data.pending_perms || [];
     renderChips();
     renderRooms();
     renderPermBanner();
@@ -51,15 +57,18 @@ async function loadRooms(silent) {
     renderConn();
   } catch (e) {
     homeFailed = e.message || String(e);
+    homeLast = "";   // 畫面可能換成錯誤字了，下次拿到同一份也要重畫
     renderConn();
     if (!silent) {
       listEl.innerHTML = '<div class="empty-hint">連不上伺服器：' + esc(e.message) + "</div>";
       renderHome();
     }
+  } finally {
+    homeLoading--;
   }
 }
 
-/* 專案篩選：標題列右側的原生下拉選單（10-06 本人要求從一排 chips 改成下拉；iOS 會跳系統選單，不用自己畫） */
+/* 專案篩選：標題列右側的原生下拉選單（從一排 chips 改成下拉；iOS 會跳系統選單，不用自己畫） */
 function renderChips() {
   const names = [];
   for (const r of rooms) {
@@ -264,7 +273,7 @@ $("#btn-desktop").onclick = async () => {
   if (!r) return;
   $("#sheet-actions").classList.add("hidden");
   try {
-    const d = await api("/api/room/" + r.slug + "/" + r.sid + "/desktop", { method: "POST" });
+    const d = await api("/api/room/" + r.slug + "/" + r.sid + "/desktop", { method: "POST", timeout: 60000 });   // 可能要先把桌面 app 叫起來
     sysNote(d.result === "imported" ? "已登錄進桌面 App，電腦那邊已切到這個對話" : "桌面 App 已切到這個對話");
     setTimeout(() => loadRooms(true), 3000);
   } catch (e) {

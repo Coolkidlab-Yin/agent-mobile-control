@@ -1,5 +1,6 @@
 -r requirements.txt
 pytest>=9
+httpx>=0.28   # fastapi.testclient 要用；測試全靠它
 ruff>=0.16
 pillow>=12.3   # make_icon.py 重產圖示才需要
 playwright>=1.63   # check.cmd ui 的手機介面測試；瀏覽器另外裝一次：python -m playwright install chromium

@@ -14,7 +14,7 @@ PERMS = {}  # perm_id -> {"run_id"|None, "sid", "tool", "detail", "preview", "re
 PERM_TTL = 25 * 60 * 60     # 沒人理的授權卡幾秒後不再列出。桌面確認框沒有時限，hook（mods/perm）等 24 小時，這裡要比它長（11-05）
 ANSWERED_KEEP_S = 60 * 60   # 答過的卡再留一小時讓手機鎖卡片，之後從記憶體清掉（state.sqlite 裡還在）
 WAITER_GONE_S = 40          # 等待程式（hook／MCP）每輪最多 20 秒來問一次；兩輪沒來＝它已經不在了
-_RUNTIME_KEYS = ("checked", "scan_from", "scan_stat", "last_poll", "answered_at")   # 只活在記憶體、不落地的欄位
+_RUNTIME_KEYS = ("checked", "scan_from", "scan_stat", "scan_use", "last_poll", "answered_at")   # 只活在記憶體、不落地的欄位
 
 
 def _perm_card(perm_id, p):
@@ -81,17 +81,21 @@ def _desktop_answered(p):
             return None
         # 固定只翻檔尾 256KB 在忙碌的對話會漏：10-01 一個 7.9MB 的 session，卡片建立後又長了 1MB，
         # 桌面早答過的 tool_result 落在窗口外，卡片就掛滿一小時、手機跳「好幾步前」的題。
-        # 改成第一次對帳時記下當時檔尾往前 1MB 的位置，之後一律從那裡讀到檔尾，檔案再長都涵蓋得到。
+        # 改成第一次對帳時從當時檔尾往前 1MB 讀起，之後只讀新寫進來的完整行（scan_from 跟著往前推，
+        # 讀到的 tool_use id 記在 scan_use），檔案再長都涵蓋得到，也不會卡片開越久每次讀越多。
         start = p.get("scan_from")
         if start is None:
-            start = p["scan_from"] = max(0, size - 1024 * 1024)
+            start = max(0, size - 1024 * 1024)
         with open(g[0], "rb") as f:
             f.seek(start)
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            data = f.read()
+        end = data.rfind(b"\n") + 1   # 寫到一半的最後一行留到下次
+        p["scan_from"] = start + end
+        lines = data[:end].decode("utf-8", "replace").splitlines()
         p["scan_stat"] = (size, st.st_mtime_ns)
     except OSError:
         return None
-    use_id = None
+    use_id = p.get("scan_use")
     for line in lines:
         rec = _loads(line)
         if not rec:
@@ -103,7 +107,7 @@ def _desktop_answered(p):
             if not isinstance(b, dict):
                 continue
             if rec.get("type") == "assistant" and b.get("type") == "tool_use" and _perm_key(b.get("input")) == cmd:
-                use_id = b.get("id")
+                use_id = p["scan_use"] = b.get("id")
             elif use_id and rec.get("type") == "user" and b.get("type") == "tool_result" and b.get("tool_use_id") == use_id:
                 txt = str(b.get("content"))[:200].lower()
                 return "deny" if ("denied" in txt or "拒絕" in txt or b.get("is_error")) else "allow"
@@ -114,6 +118,10 @@ def refresh_desktop_answer(p, now=None, pid=None):
     """桌面 session 的卡：每 2 秒最多對一次 jsonl，看桌面是不是已經答了；答了就記成 desktop（給 pid 就順便落地）。
     手機來列卡時叫，hook 自己來輪詢時也要叫——不然桌面先答之後 hook 會一直輪詢到 9.5 分鐘逾時（10-06）。"""
     now = now or time.time()
+    # 危險指令 hook 開的 notify_only 卡沒人輪詢，等待程式一過 WAITER_GONE_S 就算不在：不再列進「在等你」，
+    # 也就不必每次 home/tail 都去翻 jsonl（常常一整天沒人答，留 25 小時）。PermissionRequest 接上後 notify_only 會變 False
+    if p.get("notify_only") and waiter_gone(p, now):
+        return
     if p["answer"] is None and p.get("run_id") is None and now - p["created"] > 3 and now - p.get("checked", 0) > 2:
         p["checked"] = now
         d = _desktop_answered(p)

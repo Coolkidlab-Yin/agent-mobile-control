@@ -35,6 +35,9 @@ EXIT_RE = re.compile(r"^(?:Error: )?Exit code (\d+)", re.M)
 GIT_TIMEOUT = 5
 OUTPUT_TAIL = 600          # 測試輸出只留尾巴這麼多字（總結行都在尾巴）
 MAX_HUNKS_PER_FILE = 200   # ponytail: 一個檔超過這麼多差異塊就只留最後的；真要全看進對話
+STALE_OK_S = 30           # 掃過之後幾秒內不再看檔案變了沒（見 scan_cached）
+CACHE_MAX = 5000          # 保險絲：超過就整個清掉。要遠大於紀錄檔總數（重度使用者有上千份、每天多十來份）——
+                          # 設 300 時「顯示全部」一次就超過，每次清空重掃 22 秒，連一般首頁的快取也跟著沒了
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -86,22 +89,28 @@ def verdict_text(ok, exit_code, counts):
     return "指令失敗（exit %s）" % (exit_code if exit_code is not None else "?")
 
 
+def _tool_lines(path):
+    """逐行讀、只吐有 tool_use／tool_result 的行，不整檔進記憶體：最大的紀錄 327MB，
+    整檔 read＋decode＋splitlines 時行程峰值到過 2GB。粗篩用位元組比，純文字的行連 decode 都省。"""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        for raw in f:
+            if b'"tool_use"' in raw or b'"tool_result"' in raw:
+                yield raw.decode("utf-8", "replace")
+
+
 def scan_transcript(path):
     """單次掃完整個 jsonl。回 {"edits": {abs: {...}}, "tests": [...], "commits": [...], "first_ts", "last_edit_ts"}。"""
     out = {"edits": {}, "tests": [], "commits": [], "first_ts": None, "last_edit_ts": None}
     uses = {}   # tool_use_id -> (name, input, ts)
-    try:
-        with open(path, "rb") as f:
-            raw = f.read()
-    except OSError:
-        return out
-    for line in raw.decode("utf-8", "replace").splitlines():
-        if '"tool_use"' not in line and '"tool_result"' not in line:   # 粗篩：純文字的行不用解析
-            continue
+    for line in _tool_lines(path):
         rec = _loads(line)
         if not rec:
             continue
-        ts = _iso_epoch(rec.get("timestamp")) if isinstance(rec.get("timestamp"), str) else None
+        ts =_iso_epoch(rec.get("timestamp")) if isinstance(rec.get("timestamp"), str) else None
         if out["first_ts"] is None and ts:
             out["first_ts"] = ts
         content = (rec.get("message") or {}).get("content")
@@ -166,19 +175,25 @@ def scan_transcript(path):
 
 
 def scan_cached(path):
+    """按 (size, mtime) 快取；掃完 STALE_OK_S 秒內就算檔案又變了也回舊結果——跑著的對話每秒都在長，
+    手機每 2.5 秒刷一次首頁，不擋的話大檔會一直被重掃（事件迴圈被餓住的起因之一）。"""
     path = Path(path)
+    key = str(path)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and time.monotonic() - hit[2] < STALE_OK_S:
+            return hit[1]
     try:
         st = path.stat()
     except OSError:
         return scan_transcript(path)
-    key = str(path)
-    with _CACHE_LOCK:
-        hit = _CACHE.get(key)
-        if hit and hit[0] == (st.st_size, st.st_mtime_ns):
-            return hit[1]
+    if hit and hit[0] == (st.st_size, st.st_mtime_ns):
+        return hit[1]
     res = scan_transcript(path)
     with _CACHE_LOCK:
-        _CACHE[key] = ((st.st_size, st.st_mtime_ns), res)
+        if len(_CACHE) > CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = ((st.st_size, st.st_mtime_ns), res, time.monotonic())
     return res
 
 

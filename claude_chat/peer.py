@@ -43,6 +43,9 @@ OBS_KINDS = ("turn.start", "turn.complete", "receive")
 def observe(sid, kind, ts=None, turn_id="", reason=""):
     """記一筆觀測；kind=receive 時順手把這個對話最早還在等的直送回條標成 delivered。回有沒有對到回條。"""
     ts = ts or time.time()
+    if len(OBS) > 500:   # 一個對話一筆、只在記憶體；太多就清掉一天沒動靜的
+        for k in [k for k, v in OBS.items() if (v["last"] or 0) < ts - 86400]:
+            OBS.pop(k, None)
     o = OBS.setdefault(sid, {"executing": False, "turn_id": "", "since": None, "last": None, "last_kind": "", "reason": ""})
     o.update(last=ts, last_kind=kind)
     if kind == "turn.start":

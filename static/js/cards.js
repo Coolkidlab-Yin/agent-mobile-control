@@ -5,12 +5,9 @@
 /* ---------- AskUserQuestion 選項卡 ---------- */
 function renderAskCard(it, parent) {
   const card = buildAskCard(it.questions, icon("help") + "它想問你", (answers, freeText, skipped) => {
-    api("/api/ask/" + it.ask_id + "/answer", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ answers: answers || {}, free_text: freeText || "", skipped: !!skipped }),
-    }).catch(() => {});
-    lockAskCard(it.ask_id, skipped ? "（已跳過）" : null);
+    postCard(card, "/api/ask/" + it.ask_id + "/answer",
+      { answers: answers || {}, free_text: freeText || "", skipped: !!skipped },
+      () => lockAskCard(it.ask_id, skipped ? "（已跳過）" : null));
   });
   card.dataset.askId = it.ask_id;
   (parent || msgsEl).appendChild(card);
@@ -89,8 +86,30 @@ function lockAskCard(askId, note) {
   document.querySelectorAll('.ask-card[data-ask-id="' + askId + '"]').forEach((card) => lockCard(card, note));
 }
 
+/* 卡片送出：先標「送出中…」、按鈕先鎖住；伺服器收到才鎖成最終狀態，沒送到就解鎖讓人再按。
+   以前是先畫成「已允許」再送、失敗吞掉：斷網時按了允許，伺服器沒收到，agent 一直卡著等。 */
+function cardStatus(card, text, isErr) {
+  let n = card.querySelector(".card-status");
+  if (!text) { if (n) n.remove(); return; }
+  if (!n) { n = document.createElement("div"); card.appendChild(n); }
+  n.className = "ask-note card-status" + (isErr ? " err" : "");
+  n.textContent = text;
+}
+function postCard(card, url, body, onOk) {
+  cardStatus(card, "送出中…");
+  card.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+  api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then(() => { cardStatus(card, null); onOk(); })
+    .catch((e) => {
+      if (card.classList.contains("done")) return;   // 等的時候桌面或事件流已經答掉了
+      card.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
+      cardStatus(card, "沒送到，再按一次（" + e.message + "）", true);
+    });
+}
+
 function lockCard(card, note) {
   if (card.classList.contains("done")) return;
+  cardStatus(card, null);
   card.classList.add("done");
   card.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
   if (note) {
@@ -120,11 +139,9 @@ function renderPermCard(it, parent) {
   if (it.tool === "AskUserQuestion" && it.questions) {
     // 桌面正在跑的對話問選擇題：桌面 App 也跳了同一題，先答的算數；答案走授權通道回填
     const qc = buildAskCard(it.questions, icon("help") + "桌面的對話想問你（桌面也跳了同一題，先答的算數）", (answers, freeText, skipped) => {
-      api("/api/perm/" + it.perm_id + "/answer", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ decision: skipped ? "deny" : "allow", answers: answers || {}, free_text: freeText || "" }),
-      }).catch(() => {});
-      lockPermCard(it.perm_id, skipped ? "（已跳過）" : "已回答");
+      postCard(qc, "/api/perm/" + it.perm_id + "/answer",
+        { decision: skipped ? "deny" : "allow", answers: answers || {}, free_text: freeText || "" },
+        () => lockPermCard(it.perm_id, skipped ? "（已跳過）" : "已回答"));
     });
     qc.classList.add("perm-card");
     qc.dataset.permId = it.perm_id;
@@ -148,13 +165,8 @@ function renderPermCard(it, parent) {
       '<button class="ask-opt perm-deny"><b>拒絕</b></button>' +
     "</div>" +
     (it.source === "desktop" ? "" : '<button class="ask-skip perm-all">這次工作剩下的全部允許（不再問）</button>');
-  const submit = (decision) => {
-    api("/api/perm/" + it.perm_id + "/answer", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision }),
-    }).catch(() => {});
-    lockPermCard(it.perm_id, decision === "deny" ? "已拒絕" : decision === "allow_all" ? "已允許（之後不再問）" : "已允許");
-  };
+  const submit = (decision) => postCard(card, "/api/perm/" + it.perm_id + "/answer", { decision },
+    () => lockPermCard(it.perm_id, decision === "deny" ? "已拒絕" : decision === "allow_all" ? "已允許（之後不再問）" : "已允許"));
   card.querySelector(".perm-allow").onclick = () => submit("allow");
   card.querySelector(".perm-deny").onclick = () => submit("deny");
   const allBtn = card.querySelector(".perm-all");

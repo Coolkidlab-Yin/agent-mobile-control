@@ -15,11 +15,13 @@ function bgAgo(sec) {
   const h = (sec / 3600).toFixed(1);
   return (h.endsWith(".0") ? h.slice(0, -2) : h) + " 小時";
 }
+let bgBusy = false;   // 上一次還沒回來就跳過，慢網路下不疊請求
 async function pollBg() {
   const room = current;
-  if (!room || !room.sid || (room.engine || "claude") !== "claude" || document.hidden) return;
+  if (bgBusy || !room || !room.sid || (room.engine || "claude") !== "claude" || document.hidden) return;
   let d;
-  try { d = await api("/api/bg/" + room.slug + "/" + room.sid); } catch (_) { return; }
+  bgBusy = true;
+  try { d = await api("/api/bg/" + room.slug + "/" + room.sid); } catch (_) { return; } finally { bgBusy = false; }
   if (current !== room) return;   // 等回應時已經換房
   bgData = d.tasks || [];
   bgNow = d.now || Date.now() / 1000;

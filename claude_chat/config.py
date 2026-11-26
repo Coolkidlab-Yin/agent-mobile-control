@@ -29,6 +29,7 @@ CONFIG_FILE = BASE / "config.json"
 CONFIG_DEFAULTS = {
     "bind_tailscale": False,   # True = 也綁 Tailscale IP，手機才連得到
     "auth_token": "",          # 綁網路時強烈建議設；空字串 = 不驗證
+    "extra_hosts": [],         # Host／Origin 白名單額外允許的主機名（例如 Tailscale MagicDNS 名稱）；本機與伺服器綁的 IP 自動允許
     "default_mode": "plan",    # plan / edits / auto，auto 等於讓 AI 免詢問執行指令
     "extra_file_roots": [],    # /api/file 額外開放的資料夾，預設只開上傳目錄
     "allow_home_reads": False, # True = /api/file 可讀整個家目錄（含憑證，危險）

@@ -9,6 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from claude_chat.config import CONFIG  # noqa: E402  要等上面把 ROOT 放進 sys.path
+
+# 自己的 config.json 設了通行碼之後，沒帶通行碼的測試會全被 401 擋掉；白名單也不該吃正式設定。要測認證的自己 monkeypatch
+CONFIG["auth_token"] = ""
+CONFIG["extra_hosts"] = []
+
 
 @pytest.fixture(autouse=True)
 def _tmp_desktop_gens(tmp_path_factory, monkeypatch):

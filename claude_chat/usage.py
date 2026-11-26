@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """方案額度（Anthropic OAuth usage API）與本機 token 統計。"""
 import json
+import threading
 import time
 
 from .config import HOME, PROJECTS_DIR
@@ -62,45 +63,65 @@ MODEL_LABELS = {
     "claude-sonnet-5": "Sonnet 5",
     "claude-haiku-4-5-20251001": "Haiku 4.5",
 }
-_usage_cache = {}  # path -> (mtime_ns, size, {(day, model): [msgs, in, out, cr, cw]})
+_usage_lock = threading.Lock()
+_usage_cache = {}  # path -> {"off": 讀到哪, "seen": 算過的 requestId, "agg": {(day, model): [msgs, in, out, cr, cw]}}
 
 
-def _usage_of_file(f):
-    from datetime import datetime
-    agg = {}
-    seen = set()
+def _usage_of_file(f, size):
+    """增量讀（同 bgtasks._bg_scan）：記住讀到哪，只解析新寫進來的完整行；檔案變小就從頭來。
+    以前檔案一變就整檔重讀，最近 8 天 448 檔 2.9GB，用量頁第一次 22.8 秒、之後每次也要重讀還在長的大檔。
+    狀態是累加的：兩個請求同時讀同一檔會算兩次，所以整段上鎖。"""
+    with _usage_lock:
+        return dict(_usage_scan(f, size))
+
+
+def _usage_scan(f, size):
+    st = _usage_cache.get(str(f))
+    if st is None or size < st["off"]:
+        st = _usage_cache[str(f)] = {"off": 0, "seen": set(), "agg": {}}
+    if size <= st["off"]:
+        return st["agg"]
     try:
-        lines = f.read_bytes().decode("utf-8", "replace").splitlines()
+        with open(f, "rb") as fh:
+            fh.seek(st["off"])
+            for raw in fh:
+                if not raw.endswith(b"\n"):   # 寫到一半的最後一行留到下次
+                    break
+                st["off"] += len(raw)
+                if b'"usage"' in raw:
+                    _usage_line(_loads(raw.decode("utf-8", "replace")), st["seen"], st["agg"])
     except OSError:
-        return agg
-    for line in lines:
-        rec = _loads(line)
-        if not rec or rec.get("type") != "assistant":
-            continue
-        msg = rec.get("message") or {}
-        u = msg.get("usage")
-        if not isinstance(u, dict):
-            continue
-        mid = rec.get("requestId") or msg.get("id")
-        if mid and mid in seen:
-            continue
-        if mid:
-            seen.add(mid)
-        ts = rec.get("timestamp")
-        try:
-            day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%m-%d")
-        except Exception:
-            continue
-        model = msg.get("model") or "?"
-        model = MODEL_LABELS.get(model, model)
-        k = (day, model)
-        a = agg.setdefault(k, [0, 0, 0, 0, 0])
-        a[0] += 1
-        a[1] += u.get("input_tokens", 0) or 0
-        a[2] += u.get("output_tokens", 0) or 0
-        a[3] += u.get("cache_read_input_tokens", 0) or 0
-        a[4] += u.get("cache_creation_input_tokens", 0) or 0
-    return agg
+        pass
+    return st["agg"]
+
+
+def _usage_line(rec, seen, agg):
+    from datetime import datetime
+    if not rec or rec.get("type") != "assistant":
+        return
+    msg = rec.get("message") or {}
+    u = msg.get("usage")
+    if not isinstance(u, dict):
+        return
+    mid = rec.get("requestId") or msg.get("id")
+    if mid and mid in seen:
+        return
+    if mid:
+        seen.add(mid)
+    ts = rec.get("timestamp")
+    try:
+        day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%m-%d")
+    except Exception:
+        return
+    model = msg.get("model") or "?"
+    model = MODEL_LABELS.get(model, model)
+    k = (day, model)
+    a = agg.setdefault(k, [0, 0, 0, 0, 0])
+    a[0] += 1
+    a[1] += u.get("input_tokens", 0) or 0
+    a[2] += u.get("output_tokens", 0) or 0
+    a[3] += u.get("cache_read_input_tokens", 0) or 0
+    a[4] += u.get("cache_creation_input_tokens", 0) or 0
 
 
 def token_usage(days=7):
@@ -108,6 +129,7 @@ def token_usage(days=7):
     from datetime import datetime
     cutoff = time.time() - (min(days, 30) + 1) * 86400
     merged = {}
+    alive = set()
     try:
         for proj in PROJECTS_DIR.iterdir():
             if not proj.is_dir():
@@ -119,15 +141,14 @@ def token_usage(days=7):
                     continue
                 if st.st_mtime < cutoff or st.st_size < 200:
                     continue
-                key = str(f)
-                cached = _usage_cache.get(key)
-                if not (cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size):
-                    cached = (st.st_mtime_ns, st.st_size, _usage_of_file(f))
-                    _usage_cache[key] = cached
-                for k, v in cached[2].items():
+                alive.add(str(f))
+                for k, v in _usage_of_file(f, st.st_size).items():
                     a = merged.setdefault(k, [0, 0, 0, 0, 0])
                     for i in range(5):
                         a[i] += v[i]
+        with _usage_lock:
+            for k in set(_usage_cache) - alive:   # 掉出統計範圍的檔不再留著（快取裡每檔都有 requestId 集合）
+                del _usage_cache[k]
     except OSError:
         pass
 

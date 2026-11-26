@@ -65,6 +65,30 @@ def test_scan_collects_edits_tests_and_commits(tmp_path):
     assert s["last_edit_ts"] == T0 + 31
 
 
+def test_big_transcript_is_scanned_line_by_line_not_read_whole(tmp_path):
+    """行程峰值到過 2GB：327MB 的紀錄整檔 read＋decode＋splitlines。逐行讀的記憶體只跟最長那一行有關。"""
+    import tracemalloc
+    f, a, new = transcript(tmp_path)
+    small = C.scan_transcript(f)
+    body = f.read_bytes()
+    filler = dump_line() * 12000   # 約 23MB 純文字回覆（粗篩會跳過）
+    big = tmp_path / "big.jsonl"
+    big.write_bytes(filler + body.replace(b"\n", b"\r\n", 2))   # 前兩行換成 CRLF：splitlines 認、逐行讀也要認
+    tracemalloc.start()
+    try:
+        s = C.scan_transcript(big)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert s == small
+    assert peak < 4 * 1024 * 1024, peak   # 整檔讀至少 24MB×2（bytes＋str）
+
+
+def dump_line():
+    from helpers import dump
+    return dump(assistant("閒聊" * 300)).encode("utf-8")
+
+
 def test_freshness_is_stale_when_edits_follow_the_test_and_unverified_without_fingerprint(tmp_path):
     f, a, new = transcript(tmp_path)
     s = C.scan_transcript(f)
@@ -78,7 +102,7 @@ def test_freshness_is_stale_when_edits_follow_the_test_and_unverified_without_fi
     assert C.freshness(s["tests"][1], s, fp) == "stale"
 
 
-def test_summary_and_cache_follow_the_file(tmp_path):
+def test_summary_and_cache_follow_the_file(tmp_path, monkeypatch):
     f, a, new = transcript(tmp_path)
     sm = C.summary(f)
     assert sm["n_files"] == 2 and sm["n_edits"] == 3 and sm["test"]["ok"] is False and sm["test"]["freshness"] == "unverified"
@@ -86,7 +110,9 @@ def test_summary_and_cache_follow_the_file(tmp_path):
     assert C.scan_cached(f) is first   # 檔沒變就用快取
     from helpers import append_jsonl
     append_jsonl(f, [assistant([tool_use("Edit", {"file_path": a}, "u9")], ts=iso(T0 + 90)), edit_rec("u9", a, T0 + 91)])
-    assert C.scan_cached(f) is not first and C.summary(f)["n_edits"] == 4   # 檔長了就重掃
+    assert C.scan_cached(f) is first   # 剛掃過（STALE_OK_S 秒內）：檔長了也先回舊的，不重掃大檔
+    monkeypatch.setattr(C, "STALE_OK_S", 0)
+    assert C.scan_cached(f) is not first and C.summary(f)["n_edits"] == 4   # 過了那段時間，檔長了就重掃
     assert C.summary(write_jsonl(tmp_path / "empty.jsonl", [assistant("hi")])) is None   # 沒改過東西就不給摘要
 
 
@@ -124,8 +150,9 @@ def test_test_regex_matches_runners_but_not_lookalikes():
     assert not any(C.TEST_RE.search(c) for c in no), [c for c in no if C.TEST_RE.search(c)]
 
 
-def test_summary_prefers_latest_test_with_a_verdict_but_never_hides_a_later_failure(tmp_path):
+def test_summary_prefers_latest_test_with_a_verdict_but_never_hides_a_later_failure(tmp_path, monkeypatch):
     from helpers import append_jsonl
+    monkeypatch.setattr(C, "STALE_OK_S", 0)   # 同一個檔馬上改了再看
     recs = [assistant([tool_use("Bash", {"command": "pytest -q"}, "t1")], ts=iso(T0)), bash_rec("t1", "3 passed in 1s\n", T0 + 1),
             assistant([tool_use("Bash", {"command": "pytest -q -x | sed -n '1,5p'"}, "t2")], ts=iso(T0 + 10)),
             bash_rec("t2", "....\n", T0 + 11)]   # 成功但總結行被切掉：雜訊，不該蓋過前一次

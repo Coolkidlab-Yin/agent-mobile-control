@@ -5,6 +5,7 @@ rem start-server.cmd, then print the new process start time as proof.
 rem A health-check 200 alone is NOT proof of a restart - a stale process answers 200 too.
 rem Refuses while a desktop permission/question card is still being polled by its hook: the restart would kill
 rem the hook (the desktop dialog keeps waiting, the phone card vanishes). Answer the cards first, or: restart-server.cmd force
+rem Exit code: 0 = health OK, 1 = health FAILED, 2 = not restarted (cards still waiting).
 setlocal
 set "HERE=%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -15,11 +16,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Start-Sleep 1; Start-Process -WindowStyle Hidden -FilePath (Join-Path $here 'start-server.cmd');" ^
   "$ok = $false; for ($i = 0; $i -lt 20; $i++) { Start-Sleep 1; try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 http://127.0.0.1:8899/api/health; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch {} };" ^
   "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($here, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { 'pid=' + $_.ProcessId + ' started=' + $_.CreationDate };" ^
-  "if ($ok) { 'health OK - check that the started= time above is NOW' } else { 'health FAILED' }"
-if errorlevel 2 exit /b 2
+  "if ($ok) { 'health OK - check that the started= time above is NOW' } else { 'health FAILED'; exit 1 }"
+set "RC=%errorlevel%"
+if "%RC%"=="2" exit /b 2
 rem Wait for a key when double-clicked so the result stays readable. Not pause: pause hangs
 rem forever when run without a console (background shells); timeout.exe exits at once there.
 rem Full path on purpose: from Git Bash, plain 'timeout' resolves to the coreutils one.
 "%SystemRoot%\System32\timeout.exe" /t -1 2>nul
-rem timeout.exe exits 1 when there is no console; do not let that become the script's exit code.
-exit /b 0
+rem timeout.exe exits 1 when there is no console; use the PowerShell result, not that.
+exit /b %RC%

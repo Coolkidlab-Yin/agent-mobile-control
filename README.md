@@ -25,7 +25,7 @@ This tool can hand an AI agent full control of your computer. The defaults are d
 Everything below is about what happens when you loosen those.
 
 1. **Private network only, never the public internet.** Setting `bind_tailscale` puts the server on your tailnet. That is fine for a VPN only you are on. Do not port-forward it, do not give it a public IP, do not run it on a cloud box with an open port, and do not put it behind Tailscale **Funnel** (Funnel publishes to the whole internet; plain `tailscale serve` stays inside your tailnet). Treat "someone can reach this port" as equivalent to "someone is sitting at your keyboard."
-2. **Authentication is opt-in, and you should turn it on the moment you leave loopback.** Set `auth_token` in `config.json` (or the `CLAUDE_CHAT_TOKEN` environment variable). Requests from `127.0.0.1` skip the check; everything else must send the token as an `X-Auth-Token` header or a `?token=` query parameter. With no token set and `bind_tailscale` on, anyone who can reach the port has full access — they can read your history, send messages as you, and get the agent to run commands. Also note: behind a reverse proxy every request looks like it came from `127.0.0.1`, so the loopback exemption would let everyone through. Don't put this behind one.
+2. **Authentication is opt-in, and you should turn it on the moment you leave loopback.** Set `auth_token` in `config.json` (or the `CLAUDE_CHAT_TOKEN` environment variable). Requests from `127.0.0.1` skip the check. A browser opening the app from anywhere else is sent to a login page (any other request without the token gets a 401): paste the token once and an HttpOnly cookie remembers that browser for a year (scripts can send an `X-Auth-Token` header instead; the token is never accepted in a URL, where it would end up in history and logs). With no token set and `bind_tailscale` on, anyone who can reach the port has full access — they can read your history, send messages as you, and get the agent to run commands. Also note: behind a reverse proxy every request arrives from `127.0.0.1`. The server trusts the `X-Forwarded-For` header from loopback only, which is what `tailscale serve` sends, so Serve keeps the check working; a proxy that does not send that header makes every visitor look local and lets them all through. Don't put this behind one.
 3. **`auto` mode lets the agent act without asking.** In that mode Claude Code runs with `--dangerously-skip-permissions` and Codex with `--dangerously-bypass-approvals-and-sandbox`, so the agent reads files, writes files, and executes shell commands with no prompt. That is what makes "control your computer from your phone" actually work, and it is also how a malicious or careless message does real damage. The alternatives, selectable per room in the in-app Settings sheet: **`edits`** maps to Claude Code's `acceptEdits`, which auto-approves file edits and — per Anthropic's documentation — some filesystem commands too, so it is *not* a guarantee that nothing executes; **`ask`** shows every command / edit / fetch on the phone as an allow-or-deny card before it runs (see "Permission cards"); **`plan`** is genuinely read-only, and is the default. Unknown mode values are rejected outright rather than falling back to something permissive.
 4. **`/api/file` and `/api/upload` are only as safe as the folders you expose.** By default `/api/file` serves nothing but this app's own `uploads/` folder. Turning on `allow_home_reads` exposes your **entire home directory** to anyone who can reach the server — including `~/.claude/.credentials.json`, SSH keys, and every private document under it. That is a convenience trade-off, not a safe default; enable it only on a network where you are the only participant. HTML, SVG, XML and JavaScript are always sent as downloads rather than rendered, so a file the agent generated cannot execute as a page inside this app's origin.
 
@@ -40,7 +40,7 @@ If any of this is unacceptable for your situation, don't run this tool — it wa
 - **Windows.** The server currently relies on a few Windows-specific APIs (`ctypes.windll` for process-liveness checks, `taskkill` to stop a run, `CREATE_NO_WINDOW`, and an auto-detected Tailscale executable path). See [Limitations](#limitations) for what porting to macOS/Linux would involve.
 - **Python 3.10+** (tested on 3.11).
 - **Node.js + the Claude Code CLI**, installed and already logged in — i.e. running `claude` from a terminal works. That login expires roughly every four weeks; set up the 1-year token once so your phone doesn't break when it does — see [Login expiry and the 1-year token](#login-expiry-and-the-1-year-token).
-- **Tailscale (optional but recommended)** if you want to reach the server from your phone. Without it, the server only binds to `127.0.0.1` (local machine only).
+- **Tailscale on both the computer and the phone**, signed in to the same account, if you want to use it from your phone (which is the point of the tool). It is free for personal use. Without it the server only binds to `127.0.0.1` and you can only try it in a browser on the same machine. Setup is in [Phone setup (Tailscale)](#phone-setup-tailscale).
 
 ## Installation
 
@@ -58,6 +58,38 @@ Regenerating the app icons is optional — the repo already ships with `static/i
 .venv\Scripts\python make_icon.py
 ```
 
+## Phone setup (Tailscale)
+
+Out of the box the server only listens on `127.0.0.1`, so a phone cannot reach it. These five steps open it to your phone and nothing else. Do them once.
+
+1. **Install Tailscale on the computer** that runs the server ([tailscale.com/download](https://tailscale.com/download)) and sign in.
+2. **Install the Tailscale app on your phone** (App Store or Google Play) and sign in with **the same account**. Both devices should now show up in the app's device list. Leave Tailscale connected on the phone whenever you want to use this tool.
+3. **Create your config file.** In the repo folder:
+
+   ```bat
+   copy config.example.json config.json
+   .venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(18))"
+   ```
+
+   The second command prints a random 24-character passcode. Open `config.json` and set two keys:
+
+   ```json
+   "bind_tailscale": true,
+   "auth_token": "<the passcode you just generated>",
+   ```
+
+   `bind_tailscale` is what lets the phone in; leave it `false` and only the computer itself can connect. `auth_token` is what keeps everyone else on your tailnet out; never turn on the first without the second. The server logs a warning at startup if the passcode is shorter than 16 characters.
+4. **Start (or restart) the server**: double-click `start-server.cmd`, or `restart-server.cmd` if it was already running. `config.json` is only read at startup.
+5. **Open it on the phone.** On the computer, run `tailscale ip -4` to get its address (it looks like `100.x.y.z`). On the phone, open `http://100.x.y.z:8899`. You get a login page: paste the passcode once and that phone is remembered for a year. Then, on iPhone Safari, Share → Add to Home Screen.
+
+Things that trip people up:
+
+- **`http://`, not `https://`.** That is expected: traffic between your devices is already encrypted by Tailscale.
+- **Tailscale has to be running on the computer when the server starts.** The server waits up to two minutes for a Tailscale address, then gives up and listens on `127.0.0.1` only (the log says so). Start Tailscale, then run `restart-server.cmd`.
+- **Using the machine name instead of the IP** (`http://my-pc:8899`, or a `*.ts.net` name through `tailscale serve`) needs that name listed in `extra_hosts` in `config.json`, e.g. `"extra_hosts": ["my-pc", "my-pc.tailnet-name.ts.net"]`. Otherwise the server answers 400: it only accepts requests addressed to names it knows, which is what stops a malicious web page from talking to it through your browser.
+- **The agent can only read at first.** The default mode is `plan`. Pick another mode per room in the in-app Settings sheet once you have read security warning 3.
+- **No logout button.** To sign every device out, change `auth_token` and restart the server.
+
 ## Usage
 
 **Start the server:**
@@ -71,7 +103,7 @@ or just double-click `start-server.cmd` (starts it hidden, in the background).
 **Open it:**
 
 - Locally: `http://127.0.0.1:8899`
-- From your phone, over Tailscale: `http://<your-tailscale-ip>:8899` (find your Tailscale IPv4 address with `tailscale ip -4` on the machine running the server)
+- From your phone, over Tailscale: `http://<your-tailscale-ip>:8899`. This only works after [Phone setup (Tailscale)](#phone-setup-tailscale); a fresh clone listens on `127.0.0.1` only.
 
 On iPhone Safari: Share → Add to Home Screen, and it behaves like a standalone app (icon, no browser chrome), backed by the included `manifest.webmanifest`.
 
@@ -80,7 +112,8 @@ On iPhone Safari: Share → Add to Home Screen, and it behaves like a standalone
 - The included `start-server.cmd` is the simplest way to start it manually.
 - For "always on," register it as a Windows scheduled task (or any process supervisor you prefer) that runs `pythonw.exe server.py` at logon.
 - To restart: double-click `restart-server.cmd`. It kills only the `pythonw.exe` whose command line points at this folder (not "whatever is listening on 8899" — that once took out an unrelated service), starts it again, and prints the new process's start time. Look at that time: a health-check 200 alone proves nothing, because a stale process answers 200 too. It refuses to restart while a desktop permission or question card is still being polled by its hook (the restart would kill the hook: the desktop dialog keeps waiting while the phone card vanishes); answer the cards first, or run `restart-server.cmd force`. Double-clicked, it waits for a key so you can read the result; run from a script or a background shell, it exits on its own instead of hanging. If you registered a scheduled task, re-trigger that instead.
-- Logs are written to `logs\server.log`.
+- Logs are written to `logs\server.log` (rotated at 5 MB, three old files kept); when the server runs hidden under `pythonw` (which is what `start-server.cmd` does), anything a library prints goes to `logs\stderr.log`.
+- Starting it twice is harmless once the first copy is listening: the second one sees it and exits. The exception is the startup wait for Tailscale (up to two minutes, only when `bind_tailscale` is on and Tailscale is not connected yet): the server is not listening during that wait, so don't start another copy, and `restart-server.cmd` can report `health FAILED` even though the server comes up a moment later. `restart-server.cmd` exits with 0 when the health check passes, 1 when it fails, 2 when it refused to restart.
 
 **Chat rooms:**
 
@@ -136,7 +169,7 @@ Tap "+" next to the composer to attach a photo (camera or library) or a document
 - Don't type into the same session from your desktop Claude Code and this phone UI at the same time — the list shows a "desktop open" tag as a reminder.
 - Locking your phone doesn't interrupt anything — the run keeps going on the server; reopen the room later to see the result.
 - One room can only run one message at a time; the whole server allows at most 4 concurrent runs (`MAX_CONCURRENT_RUNS` in `claude_chat/config.py`).
-- For an `https://` URL instead of `http://`, enable Tailscale **Serve** on your tailnet and run `tailscale serve --bg 8899` — optional, and it does not change who can reach the server (Serve stays inside your tailnet). Do not use Tailscale **Funnel**, which would publish it to the open internet.
+- For an `https://` URL instead of `http://`, enable Tailscale **Serve** on your tailnet, run `tailscale serve --bg 8899` and add the machine's `*.ts.net` name to `extra_hosts` — optional, and it does not change who can reach the server (Serve stays inside your tailnet). Do not use Tailscale **Funnel**, which would publish it to the open internet.
 
 ### Two-way sync with the Claude Code desktop app
 
@@ -188,7 +221,8 @@ Copy `config.example.json` to `config.json` (gitignored) and set what you need. 
 | Key | Default | What it does |
 |---|---|---|
 | `bind_tailscale` | `false` | `true` also binds your Tailscale IP so your phone can reach it. Leave it off and only this machine can connect. |
-| `auth_token` | `""` (off) | Require this token on every non-loopback request (`X-Auth-Token` header or `?token=`). **Set this whenever `bind_tailscale` is on.** The `CLAUDE_CHAT_TOKEN` environment variable overrides it. |
+| `auth_token` | `""` (off) | Passcode required from everything except `127.0.0.1`: browsers get a login page and a one-year cookie, scripts send an `X-Auth-Token` header. Use 16+ random characters. **Set this whenever `bind_tailscale` is on.** The `CLAUDE_CHAT_TOKEN` environment variable overrides it. |
+| `extra_hosts` | `[]` | Extra host names the server answers to, e.g. your MagicDNS name or the `*.ts.net` name used by `tailscale serve`. `127.0.0.1`, `localhost` and the IP the server is bound to are always allowed; anything else gets a 400. |
 | `default_mode` | `"plan"` | Permission mode used when the client doesn't specify one: `plan` (read-only), `ask` (every Bash/Edit/Write/WebFetch/MCP call is approved or denied from the phone — see "Permission cards" below), `edits`, or `auto` (no prompts — see security warning 3). |
 | `allow_home_reads` | `false` | `true` lets `GET /api/file` read anything under your home directory, credentials included. See security warning 4. |
 | `extra_file_roots` | `[]` | Additional folders `GET /api/file` may read from. |
@@ -200,9 +234,11 @@ A few constants in `claude_chat/config.py` are also worth knowing: `PORT` (8899)
 
 - **Backend:** a FastAPI app. `server.py` is only the entry point (logging, socket binding); the code lives in the `claude_chat/` package, one module per concern: `config` (paths, `config.json`, constants, the engine table), `jsonl` (transcript parsing — pure functions), `rooms` (the room list and matching against the desktop app's registry), `history` (paging and tailing a transcript), `runs` and `runner` (spawning `claude -p`, Codex and the API engines), `peer` (the named-pipe channel into a live desktop session), `perm` (permission cards), `bgtasks` (background-task detection), `usage`, `search`, `desktop` (registry files and `claude://` links), `bridge` (writing the hook/MCP config files at startup), `procs` (Windows process queries), `store` (a small SQLite state file, see below), `home` (the workbench feed), `changes` (what a session edited, tested and committed) and `api` (the FastAPI routes, which only validate and delegate). The chat list is read straight off the `.jsonl` transcript files Claude Code already writes under `~/.claude/projects/`, with an in-memory cache keyed on file size/mtime so re-scanning is cheap. The only thing the server keeps of its own is `state.sqlite` (gitignored, next to `server.py`): runs and their event streams, pending question/permission cards, and the ids of messages already sent — so a server restart no longer loses the replay of a run in progress, a card that was waiting, or lets a double-tap send the same message twice. Delete the file and the server simply starts with an empty one. The desktop app's per-session registry files (a few hundred small JSON files) are cached the same way, so the room list doesn't re-read all of them on every 5-second poll.
 - **Slow phone links:** responses over 1 KB are gzip-compressed (the room list and the JS bundle shrink 3–4×), the room list is warmed once at startup instead of on the first request, and every request from a non-loopback client is logged with its server-side time in `logs\server.log` (`req <ip> <method> <path> -> <status> <seconds>`). If the phone feels slow and those numbers are in the tens of milliseconds, the time is going into the network — typically a Tailscale DERP relay because neither side can punch through NAT; `tailscale ping <peer>` tells you whether you're direct or relayed, and a UDP 41641 port-forward on the server's router usually fixes it.
+- **Flaky phone links:** the event stream reconnects from the next event it has not seen instead of replaying the turn, and keeps retrying while the phone is offline; polls never stack (each waits for the previous one and gives up after 15 seconds); a permission card only locks once the server confirms it got your answer; a message that failed to send goes back into the input box and is re-sent under the same id, so it cannot run twice.
+- **Staying responsive:** transcript scans, permission-card reconciliation and `taskkill` run on worker threads, not on the event loop. A watchdog thread writes every thread's stack to the log when the event loop stalls for more than 3 seconds, so a freeze leaves evidence behind.
 - **Frontend:** plain HTML/CSS/JS in `static/` — no framework, no bundler. The JavaScript is split into nine files under `static/js/`, but the browser still fetches one `/static/app.js`: the server concatenates the parts in the order listed in `JS_PARTS` (`claude_chat/api.py`) and serves the result with an ETag, so an unchanged bundle comes back as a 304 — one request instead of nine, which matters on a relayed phone link. After editing JS or CSS, bump the `?v=` query strings in `static/index.html`, otherwise a Home-Screen app keeps its cached copy.
 - **Sending a message** shells out to `claude -p --resume <session-id> --output-format stream-json --verbose <permission-flags>` and streams the resulting JSON events back to the browser over Server-Sent Events (`GET /api/run/{run_id}/events`), so the UI updates live as Claude works.
-- **Network exposure:** the server only binds to `127.0.0.1` plus (if detected) your machine's Tailscale IPv4 address — nothing else. It is not reachable from your regular home Wi-Fi/LAN or the public internet unless you explicitly change `bind_hosts()`.
+- **Network exposure:** the server only binds to `127.0.0.1` plus, when `bind_tailscale` is `true`, your machine's Tailscale IPv4 address — nothing else. It is not reachable from your regular home Wi-Fi/LAN or the public internet unless you explicitly change `bind_hosts()`.
 
 ### Workbench (the home screen)
 
@@ -343,7 +379,8 @@ When a Claude Code run stops because the plan's limit is reached (`You've hit yo
 - **"claude" can't be found / server won't start a run:** the executable lookup logic lives in `resolve_claude_cmd()` in `claude_chat/config.py`. It tries, in order: the Claude Code CLI's own `claude.exe`, then `node` + `cli.js` directly, then falls back to `claude.cmd` via `cmd.exe`. If a Claude Code / npm update moves things, start here.
 - **The phone shows a permission/question card for something you already answered on the desktop, sometimes several steps old:** the server decides "already answered" by finding the tool result in the session transcript. It now scans from 1 MB before the card was created to the end of the file; older builds looked only at the last 256 KB, which a busy desktop session outgrows within minutes, so the card lingered for the full hour TTL.
 - **A room says "the server restarted during the previous turn":** a run was in progress when the server process was replaced. Its events up to that point are still replayed from `state.sqlite`, but the run's outcome is recorded as *unknown* rather than guessed; the session itself is fine — just send the next message.
-- **Nothing shows up from your phone:** confirm Tailscale is installed, running, and logged into the same tailnet as your phone; confirm `tailscale ip -4` on the server machine returns a `100.x.x.x` address; confirm you're using that IP (not `127.0.0.1`) from the phone.
+- **Nothing shows up from your phone:** work through [Phone setup (Tailscale)](#phone-setup-tailscale) again. The usual causes, in order: `config.json` does not exist or `bind_tailscale` is still `false` (the startup line in `logs\server.log` lists the addresses it is listening on; if it only says `127.0.0.1`, that is it); the server was started before Tailscale connected (restart it); Tailscale is off on the phone or signed in to a different account; you typed `127.0.0.1` instead of the computer's `100.x.y.z` address.
+- **The phone reaches the server but gets an error page:** every request from the phone is logged in `logs\server.log` with its status. `400` means the address you typed is not a name the server answers to (use the `100.x.y.z` IP or add the name to `extra_hosts`); `401` means a wrong or missing passcode (open `/login`); `403` means the request came from a different site than the one it was sent to, which a normal phone browser never does.
 
 ## Development
 
@@ -358,7 +395,7 @@ When a Claude Code run stops because the plan's limit is reached (`You've hit yo
 
 - **The five API-key engines have never actually been exercised.** Grok, Gemini, ChatGPT, DeepSeek and OpenRouter are wired up — the engine picker, the "no key set" gate, and the key/model settings UI all work — but no real request has ever been sent through `run_api()`. The `/chat/completions` streaming parse, its error handling, and the `api-chats/` transcript writing are correct on paper and untested in practice. Claude Code and Codex are the two that have actually been used. Bug reports welcome.
 - **Windows only, as written.** Porting to macOS/Linux means replacing the `ctypes.windll`-based process-liveness check, the `taskkill` call used to stop a run, `CREATE_NO_WINDOW`, and the Tailscale executable auto-detection (or dropping/reimplementing that last one for the target platform).
-- **Authentication is a single shared token, and it is off by default.** There are no accounts, no roles, and no per-user anything: either you know the token or you don't (and requests from `127.0.0.1` skip the check entirely). That is enough for one person on a private network and nowhere near enough for multi-user or internet-facing use.
+- **Authentication is a single shared token, and it is off by default.** There are no accounts, no roles, and no per-user anything: either you know the token or you don't (and requests from `127.0.0.1` skip the check entirely). There is no logout: changing the token and restarting signs everyone out. The login cookie is sent to every port on the same host name, because browsers do not separate plain-http cookies by port. That is enough for one person on a private network and nowhere near enough for multi-user or internet-facing use.
 - **No built-in HTTPS.** Use `tailscale serve` if you want a TLS-terminated URL.
 - **Desktop-app sync relies on undocumented behaviour** (the per-session registry files and the `claude://resume` deep link). It works on desktop app 1.40609.1; if a newer release changes either, the room list falls back to transcripts-only and the sync buttons stop doing anything useful.
 - **Single machine, single user.** There's no concept of accounts; concurrency is capped globally (`MAX_CONCURRENT_RUNS`), not per-user.
