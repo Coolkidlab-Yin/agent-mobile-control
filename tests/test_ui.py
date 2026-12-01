@@ -689,15 +689,15 @@ def test_relay_button_absent_on_normal_replies(page):
 
 
 def test_desktop_child_sessions_sit_under_their_parent_in_both_lists(page, monkeypatch):
-    """桌面 app 分出的子對話排在父對話正下方、縮排、標「分支／子任務」；父對話不在清單就照時間排、標從哪分出。
-    scan_rooms 換成假的五間房，不碰真的對話紀錄。"""
+    """桌面 app 分出的子對話排在父對話正下方、縮排；卡片最上面一行寫「↳ 分支自「父」」，父對話標「分出 N 個」；
+    父對話不在清單（封存）就照時間排、那一行只寫名字不能點。scan_rooms 換成假的五間房，不碰真的對話紀錄。"""
     from claude_chat import api as A
     now = time.time()
     base = dict(slug="C--work-ui", project_name="uiproj", preview="", running=True, busy=False, live=False,
                 engine="claude", app=False, desktop=True, archived=False, child_kind="")
     fake = [dict(base, sid="s-new", title="最新的", last_epoch=now),
             dict(base, sid="s-kid", title="父 (fork)", last_epoch=now - 10, parent_sid="s-par", parent_title="父",
-                 child_kind="fork"),
+                 child_kind="fork", started_epoch=now - 600),
             dict(base, sid="s-mid", title="中間的", last_epoch=now - 20),
             dict(base, sid="s-par", title="父", last_epoch=now - 30),
             dict(base, sid="s-orphan", title="孤兒", last_epoch=now - 40, parent_sid="", parent_title="封存的父",
@@ -707,11 +707,77 @@ def test_desktop_child_sessions_sit_under_their_parent_in_both_lists(page, monke
     page.locator("#home-tabs button[data-v='running']").click()
     expect(page.locator(".hcard .hc-title")).to_have_text(["最新的", "中間的", "父", "父 (fork)", "孤兒"])
     expect(page.locator(".hcard.child .hc-title")).to_have_text(["父 (fork)"])
-    expect(page.locator(".hcard.child .tag.fork")).to_have_text("分支")
-    expect(page.locator(".hcard", has_text="孤兒").locator(".tag.fork")).to_have_text("子任務：從「封存的父」")
+    expect(page.locator(".hcard.child .fork-line")).to_have_text("↳ 分支自「父」")
+    expect(page.locator(".hcard.child .hc-meta")).to_contain_text("開始")   # 分支一律標開始時間
+    expect(page.locator(".hcard", has_text="孤兒").locator(".fork-line")).to_have_text("↳ 子任務自「封存的父」")
+    expect(page.locator(".hcard", has_text="孤兒").locator(".fork-line.go")).to_have_count(0)
+    expect(page.locator(".hcard").nth(2).locator(".tag.fork")).to_have_text("分出 1 個")
     page.locator("#bottom-nav [data-tab='all']").click()
     expect(page.locator(".room-title")).to_have_text(["最新的", "中間的", "父", "父 (fork)", "孤兒"])
     expect(page.locator(".room-wrap.child .room-title")).to_have_text(["父 (fork)"])
+    expect(page.locator(".room-wrap.child .fork-line")).to_have_text("↳ 分支自「父」")
+
+
+def test_fork_in_another_tab_says_where_its_parent_is_and_opens_it(page, monkeypatch):
+    """手機上分支不明顯。分支在「執行中」、父對話在「已完成」：
+    那一行要說父對話在哪個分頁，點那一行開父對話（不是開分支）。"""
+    from claude_chat import api as A
+    now = time.time()
+    base = dict(slug="C--work-ui", project_name="uiproj", preview="", busy=False, live=False, engine="claude",
+                app=False, desktop=True, archived=False, child_kind="")
+    fake = [dict(base, sid="s-kid2", title="分出來的", last_epoch=now, running=True, parent_sid="s-old",
+                 parent_title="老對話", child_kind="fork", started_epoch=now - 60),
+            dict(base, sid="s-old", title="老對話", last_epoch=now - 9000, running=False)]
+    monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
+    page.reload()
+    page.locator("#home-tabs button[data-v='running']").click()
+    line = page.locator(".hcard .fork-line.go")
+    expect(line).to_have_text("↳ 分支自「老對話」（在已完成）")
+    line.click()
+    expect(page.locator("#chat-title")).to_have_text("老對話")
+
+
+def test_same_name_cards_show_when_each_started(page, monkeypatch):
+    """同專案同名（排程每天跑、同一句提示開的）要分得出來：撞名的卡標開始時間，不撞名的不標，免得每張都多一串字。"""
+    from claude_chat import api as A
+    now = time.time()
+    base = dict(slug="C--work-ui", project_name="uiproj", preview="", running=True, busy=False, live=False,
+                engine="claude", app=False, desktop=True, archived=False, child_kind="")
+    fake = [dict(base, sid="s-a", title="每天整理信箱", last_epoch=now, started_epoch=now - 3600),
+            dict(base, sid="s-b", title="每天整理信箱", last_epoch=now - 10, started_epoch=now - 90000),
+            dict(base, sid="s-c", title="獨一無二", last_epoch=now - 20, started_epoch=now - 50)]
+    monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
+    page.reload()
+    page.locator("#home-tabs button[data-v='running']").click()
+    expect(page.locator(".hcard", has_text="每天整理信箱").locator(".hc-meta")).to_contain_text(["開始", "開始"])
+    expect(page.locator(".hcard", has_text="獨一無二").locator(".hc-meta")).not_to_contain_text("開始")
+    metas = page.locator(".hcard", has_text="每天整理信箱").locator(".hc-meta").all_inner_texts()
+    assert metas[0] != metas[1]
+
+
+def test_workbench_search_finds_by_name_and_content_across_tabs(page, monkeypatch):
+    """工作台搜尋框：不分待處理／執行中／已完成，名字就地比對、對話內容問伺服器；每張卡標出在哪個分頁；清空回到原本的分頁。"""
+    from claude_chat import api as A
+    now = time.time()
+    base = dict(slug="C--work-ui", project_name="uiproj", preview="", busy=False, live=False, engine="claude",
+                app=False, desktop=True, archived=False, child_kind="")
+    fake = [dict(base, sid="s-run", title="翻譯擴充功能", last_epoch=now, running=True),
+            dict(base, sid="s-done", title="舊的翻譯工作", last_epoch=now - 9000, running=False),
+            dict(base, sid="s-other", title="完全無關", last_epoch=now - 100, running=True)]
+    monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
+    monkeypatch.setattr(A, "search_rooms", lambda q, show_all=False: {"q": q, "rooms": [
+        {"slug": "C--work-ui", "sid": "s-other", "title": "完全無關", "project_name": "uiproj", "engine": "claude",
+         "ts": None, "hits": [{"role": "assistant", "snippet": "這段提到翻譯", "ts": None}]}] if "翻譯" in q else []})
+    page.reload()
+    box = page.locator("#home-search")
+    box.fill("翻譯")
+    expect(page.locator(".hcard .hc-title")).to_have_text(["翻譯擴充功能", "完全無關", "舊的翻譯工作"])
+    expect(page.locator(".hcard", has_text="舊的翻譯工作").locator(".tag.sec")).to_have_text("已完成")
+    expect(page.locator(".hcard", has_text="完全無關").locator(".hc-body")).to_contain_text("找到：這段提到翻譯")
+    expect(page.locator(".search-hint")).to_contain_text("3 個對話")
+    box.fill("")
+    page.locator("#home-search").dispatch_event("input")
+    expect(page.locator(".hcard .tag.sec")).to_have_count(0)
 
 
 # ---------- 網路不穩：慢、斷、失敗都不能把畫面弄錯或把東西弄丟 ----------
@@ -878,3 +944,67 @@ def test_watch_poll_does_not_stack_while_previous_request_hangs(page):
     assert held, "旁觀輪詢沒開始"
     page.wait_for_timeout(5600)   # 期間又到了兩次輪詢時間
     assert len(held) == 1, "上一個請求沒回來就又發了：%d 個" % len(held)
+
+
+def _home_card(page):
+    page.locator("#home-tabs button[data-v='done']").click()
+    page.locator(".proj-pick-btn").click()
+    card = page.locator(".hcard").first
+    expect(card).to_be_visible()
+    return card
+
+
+def test_long_press_on_home_card_opens_actions_not_the_room(page):
+    # iPhone 長按不送 contextmenu，卡片要自己計時（不然長按只跳出系統的「拷貝」）
+    card = _home_card(page)
+    assert card.evaluate("el => getComputedStyle(el).webkitUserSelect") == "none"
+    card.dispatch_event("pointerdown", {"clientX": 100, "clientY": 300})
+    expect(page.locator("#sheet-actions")).not_to_have_class(re.compile(r"hidden"), timeout=2000)
+    card.dispatch_event("pointerup")
+    card.dispatch_event("click")   # 手指放開補上的那一下不能把房間打開
+    expect(page.locator("#screen-chat")).to_have_class(re.compile(r"hidden-right"))
+
+
+def test_long_press_cancelled_by_scrolling_finger(page):
+    card = _home_card(page)
+    card.dispatch_event("pointerdown", {"clientX": 100, "clientY": 300})
+    card.dispatch_event("pointermove", {"clientX": 100, "clientY": 340})
+    page.wait_for_timeout(800)
+    expect(page.locator("#sheet-actions")).to_have_class(re.compile(r"hidden"))
+
+
+def _fixed_health(page, **over):
+    """桌面 App 有沒有裝，/api/health 回的是這台機器的實況：攔下來改成固定值再重載，換一台機器跑結果也一樣。
+    不能只在頁面上改 serverInfo：頁面一開就送出的 /api/health 晚回來會把它蓋掉。"""
+    def handle(route):
+        resp = route.fetch()
+        route.fulfill(response=resp, json={**resp.json(), **over})
+    page.route("**/api/health", handle)
+    page.reload()
+    page.wait_for_function("'desktop_app' in serverInfo")
+
+
+def test_open_in_desktop_from_chat_header_and_from_list(page):
+    calls = []
+    page.route("**/api/room/*/*/desktop", lambda route: (calls.append(1), route.fulfill(json={"ok": True, "result": "switched"})))
+    _fixed_health(page, desktop_app=True, desktop_sync="auto")
+    # 清單長按選單：人不在對話裡，結果用浮動提示講
+    card = _home_card(page)
+    card.dispatch_event("pointerdown", {"clientX": 100, "clientY": 300})
+    page.locator("#btn-desktop").click()
+    expect(page.locator(".toast")).to_have_text("桌面 App 已切到這個對話")
+    # 對話裡右上角的螢幕圖示：結果寫進對話
+    page.locator("#sheet-actions").evaluate("el => el.classList.add('hidden')")
+    card.dispatch_event("pointerup")
+    card.click()
+    btn = page.locator("#btn-chat-desktop")
+    expect(btn).to_be_visible()
+    btn.click()
+    expect(page.locator("#messages .sys-note").last).to_have_text("桌面 App 已切到這個對話")
+    assert len(calls) == 2
+
+
+def test_desktop_button_hidden_when_desktop_app_absent(page):
+    _fixed_health(page, desktop_app=False, desktop_sync="auto")
+    _home_card(page).click()
+    expect(page.locator("#btn-chat-desktop")).to_be_hidden()

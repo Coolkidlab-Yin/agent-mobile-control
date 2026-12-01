@@ -163,6 +163,14 @@ body {
 }
 .icon-btn:active { background: var(--panel3); }
 .icon-btn.back { font-size: 30px; line-height: 30px; color: var(--accent); }
+.icon-btn.busy { opacity: .35; pointer-events: none; }
+.toast {
+  position: fixed; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  z-index: 999; max-width: 86vw; padding: 10px 16px; border-radius: 14px;
+  background: var(--panel3); color: var(--text); font-size: 14px; text-align: center;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .35); pointer-events: none;
+}
+.toast.err { color: var(--bad); font-weight: 600; }
 .model-btn {
   flex: 0 0 auto; max-width: 92px; height: 32px; padding: 0 12px;
   border-radius: 16px; border: 1px solid var(--line);
@@ -173,12 +181,12 @@ body {
 
 /* ---------- 搜尋 + 專案 chips ---------- */
 .search-wrap { padding: 8px 14px; flex: 0 0 auto; }
-#search {
+#search, #home-search {
   width: 100%; padding: 9px 14px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--panel); color: var(--text);
   font-size: 15px; outline: none;
 }
-#search::placeholder { color: var(--dim); }
+#search::placeholder, #home-search::placeholder { color: var(--dim); }
 
 /* ---------- 聊天室清單 ---------- */
 .room-list { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(var(--safe-bottom) + 90px); }
@@ -200,7 +208,7 @@ body {
   transform: translateX(0); transition: transform .18s ease-out;
 }
 .room:active { background: var(--panel3); }
-.room { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.room, .hcard { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .action-btn {
   width: 100%; padding: 13px 14px; border-radius: 14px; text-align: left;
   border: 1px solid var(--line); background: var(--panel2); color: var(--text);
@@ -294,7 +302,15 @@ body {
 .tag.arch { background: var(--arch-bg); color: var(--arch-text); }
 /* 桌面 app 分出的子對話：縮排排在父對話底下 */
 .tag.fork { background: transparent; color: var(--dim); border: 1px solid var(--line); }
-.hcard.child { margin-left: 22px; }
+.hcard.child { margin-left: 22px; border-left: 3px solid var(--line); }
+/* 分支那一行：卡片最上面寫「↳ 分支自「父對話」」，點了開父對話 */
+.fork-line { font-size: 12.5px; color: var(--run-fg); font-weight: 600; margin-bottom: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-line i { font-style: normal; color: var(--dim); font-weight: 400; }
+.fork-line.go { cursor: pointer; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.home-search-wrap { padding: 0 14px 8px; }
+.empty-hint.search-hint { padding: 2px 4px 10px; text-align: left; }
+.tag.sec { background: var(--panel2); color: var(--text); }
 .room-wrap.child .room { padding-left: 34px; }
 .empty-hint { text-align: center; color: var(--dim); padding: 48px 20px; font-size: 14px; }
 /* 已完成分頁在「全部專案」時的專案按鈕 */
@@ -661,7 +677,7 @@ body { font-family: var(--heading-font); letter-spacing: -.01em; }
 
 /* ---------- 搜尋 / chips ---------- */
 .search-wrap { padding: 6px 14px 8px; }
-#search {
+#search, #home-search {
   background: var(--fill); border: none; border-radius: 10px;
   padding: 8px 12px; font-size: 17px;
 }

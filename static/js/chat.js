@@ -127,6 +127,7 @@ function openRoom(room, fromPop) {
   updateRoomBtn();
   // 模型/力度按鈕只對 Claude Code 有意義
   $("#btn-room").classList.toggle("hidden", (room.engine || "claude") !== "claude");
+  $("#btn-chat-desktop").classList.toggle("hidden", !canOpenDesktop(room));
   msgsEl.innerHTML = "";
   chatScreen.classList.remove("hidden-right");
   if (!fromPop) history.pushState({ chat: 1 }, "");

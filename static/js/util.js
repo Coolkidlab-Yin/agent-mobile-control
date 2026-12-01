@@ -10,6 +10,15 @@ function esc(s) {
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+/* 浮在畫面下方的短提示：不在對話畫面裡（清單、工作台）時用，幾秒後自己消失 */
+function toast(text, isErr) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), isErr ? 6000 : 3000);
+}
+
 function fmtTime(ts) {
   if (!ts) return "";
   const d = new Date(ts);
@@ -219,9 +228,45 @@ function nestForks(list) {
   return out;
 }
 
-function forkTag(r, depth) {
+/* 分支在手機上要一眼看得出來（電腦上很清楚、手機不明顯）：卡片最上面一行「↳ 分支自「父對話」」，
+   父對話不在眼前這份清單時補一句它在哪個分頁；點那一行直接開父對話。父對話被封存、找不到就只寫名字。 */
+const SECTION_NAME = { todo: "待處理", running: "執行中", done: "已完成" };
+function forkLine(r, inList) {
   const kind = r.child_kind === "fork" ? "分支" : r.child_kind === "side" ? "子任務" : "";
   if (!kind) return "";
-  const from = !depth && r.parent_title ? "：從「" + r.parent_title.slice(0, 16) + "」" : "";
-  return '<span class="tag fork">' + esc(kind + from) + "</span>";
+  const p = r.parent_sid ? rooms.find((x) => x.sid === r.parent_sid) : null;
+  const name = (p && p.title) || r.parent_title || "";
+  const where = p && !(inList && inList.has(p.sid)) && SECTION_NAME[p.section] ? "（在" + SECTION_NAME[p.section] + "）" : "";
+  return '<div class="fork-line' + (p ? " go" : "") + '" data-parent="' + esc(p ? p.sid : "") + '">↳ ' +
+    esc(kind + (name ? "自「" + name.slice(0, 24) + "」" : "")) + (where ? "<i>" + esc(where) + "</i>" : "") + "</div>";
+}
+
+function forkCountTag(r) {
+  const n = rooms.filter((x) => x.parent_sid === r.sid && x.sid !== r.sid).length;
+  return n ? '<span class="tag fork">分出 ' + n + " 個</span>" : "";
+}
+
+/* 開始時間：同一份清單裡撞名（排程每天跑的、同一句提示開的、桌面分支預設叫「X (fork)」）就靠它分。 */
+function startedText(r) {
+  if (!r.started_epoch) return "";
+  const d = new Date(r.started_epoch * 1000), p2 = (n) => String(n).padStart(2, "0");
+  return (d.getMonth() + 1) + "/" + d.getDate() + " " + p2(d.getHours()) + ":" + p2(d.getMinutes()) + " 開始";
+}
+
+function dupTitles(list) {
+  const key = (r) => (r.project_name || "") + "\u0000" + (r.title || "");
+  const seen = new Set(), dup = new Set();
+  for (const r of list) { const k = key(r); if (seen.has(k)) dup.add(k); else seen.add(k); }
+  return (r) => dup.has(key(r));
+}
+
+/* 卡片上的分支那一行：點了開父對話，不觸發整張卡的開房 */
+function bindForkLine(el) {
+  const fl = el.querySelector(".fork-line.go");
+  if (!fl) return;
+  fl.onclick = (e) => {
+    e.stopPropagation();
+    const p = rooms.find((x) => x.sid === fl.dataset.parent);
+    if (p) openRoom(p);
+  };
 }

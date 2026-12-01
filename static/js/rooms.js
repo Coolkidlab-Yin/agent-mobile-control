@@ -105,6 +105,7 @@ function scheduleSearch(q) {
       for (const room of r.rooms) map[room.sid] = room;
       searchHits = { q, map };
       if ($("#search").value.trim().toLowerCase() === q) renderRooms();
+      if ($("#home-search").value.trim().toLowerCase() === q) renderHome();
     } catch (e) { /* 搜不到就只留標題過濾 */ }
   }, 400);
 }
@@ -128,6 +129,7 @@ function renderRooms() {
     return;
   }
   listEl.innerHTML = "";
+  const inList = new Set(shown.map((r) => r.sid)), isDup = dupTitles(shown);
   for (const [r, depth] of nestForks(shown)) {
     const el = document.createElement("div");
     el.className = "room";
@@ -139,14 +141,15 @@ function renderRooms() {
         esc(eng === "claude" ? initial : (ENGINE_ICON[eng] || "?")) +
         (r.running || r.busy ? '<span class="dot"></span>' : "") +
       "</div>" +
-      '<div class="room-main">' +
+      '<div class="room-main">' + forkLine(r, inList) +
         '<div class="room-top"><div class="room-title">' + esc(r.title) + '</div>' +
         '<div class="room-time">' + fmtTime(r.ts) + "</div></div>" +
         '<div class="room-bottom">' +
           '<div class="room-preview">' + esc(r.running ? "正在工作中…" : r.busy ? "桌面工作中… " + (r.preview || "") : r.preview || "") + "</div>" +
           (eng !== "claude" ? '<span class="tag eng">' + esc(ENGINE_NAME[eng] || eng) + "</span>" : "") +
           '<span class="tag">' + esc(r.project_name) + "</span>" +
-          forkTag(r, depth) +
+          (isDup(r) || r.child_kind ? '<span class="tag">' + esc(startedText(r)) + "</span>" : "") +
+          forkCountTag(r) +
           (r.archived ? '<span class="tag arch">封存</span>' : "") +
           (r.live ? '<span class="tag live">桌機開著</span>' : "") +
           (eng === "claude" && r.app && !r.desktop ? '<span class="tag phone">只在手機</span>' : "") +
@@ -166,6 +169,7 @@ function renderRooms() {
     wrap.appendChild(acts);
     wrap.appendChild(el);
     attachRoomHandlers(el, r);
+    bindForkLine(el);
     listEl.appendChild(wrap);
   }
 }
@@ -268,18 +272,27 @@ function openActions(r) {
 
 $("#btn-archive").onclick = () => { if (actionRoom) doArchive(actionRoom); };
 $("#btn-delete").onclick = () => { if (actionRoom) doDelete(actionRoom); };
-$("#btn-desktop").onclick = async () => {
-  const r = actionRoom;
-  if (!r) return;
-  $("#sheet-actions").classList.add("hidden");
+const canOpenDesktop = (r) => !!(r && r.sid) && (r.engine || "claude") === "claude" && serverInfo.desktop_app && serverInfo.desktop_sync !== "off";
+$("#btn-desktop").onclick = () => { $("#sheet-actions").classList.add("hidden"); openInDesktop(actionRoom); };
+$("#btn-chat-desktop").onclick = () => openInDesktop(current);   // 對話畫面上方的螢幕圖示
+let desktopBusy = false;   // 叫桌面 app 起來最久要等一分鐘：等的時候再按不重送
+async function openInDesktop(r) {
+  if (!r || desktopBusy) return;
+  desktopBusy = true;
+  $("#btn-chat-desktop").classList.add("busy");
+  // 人正在那個對話裡就寫進對話；從清單長按進來的看不到對話畫面，改用浮在上面的提示
+  const say = (t, err) => (current && current.sid === r.sid && !chatScreen.classList.contains("hidden-right") ? sysNote : toast)(t, err);
   try {
     const d = await api("/api/room/" + r.slug + "/" + r.sid + "/desktop", { method: "POST", timeout: 60000 });   // 可能要先把桌面 app 叫起來
-    sysNote(d.result === "imported" ? "已登錄進桌面 App，電腦那邊已切到這個對話" : "桌面 App 已切到這個對話");
+    say(d.result === "imported" ? "已登錄進桌面 App，電腦那邊已切到這個對話" : "桌面 App 已切到這個對話");
     setTimeout(() => loadRooms(true), 3000);
   } catch (e) {
-    sysNote("同步失敗：" + e.message, true);
+    say("同步失敗：" + e.message, true);
+  } finally {
+    desktopBusy = false;
+    $("#btn-chat-desktop").classList.remove("busy");
   }
-};
+}
 $("#btn-rename").onclick = async () => {
   const r = actionRoom;
   if (!r) return;

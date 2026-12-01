@@ -44,7 +44,8 @@ def test_head_info_prefers_custom_title_and_flags_compacted(tmp_path):
          "message": {"role": "user", "content": "摘要"}},
     ])
     assert J._head_info(p) == {"cwd": "C:\\proj", "title": "我的 標題", "entry": "cli",
-                               "custom_title": "我的 標題", "compacted": True}
+                               "custom_title": "我的 標題", "compacted": True,
+                               "first_ts": "2026-10-04T01:00:00.000Z"}
 
 
 def test_head_info_falls_back_to_queued_then_first_real_user(tmp_path):
@@ -87,3 +88,18 @@ def test_small_helpers():
     assert J._ctx_window("claude-fable-5-1", 10) == 1_000_000
     assert J._ctx_window("claude-opus-5", 200_000) == 1_000_000
     assert J._ctx_window("claude-opus-5", 10) == 200_000
+
+
+def test_head_info_keeps_the_first_timestamp_as_start_time(tmp_path):
+    """開始時間＝檔裡第一筆帶時間的紀錄（custom-title 那行沒有時間，要跳過）。"""
+    import json
+
+    from claude_chat.jsonl import _head_info
+    f = tmp_path / "s.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in [
+        {"type": "custom-title", "customTitle": "標題"},
+        {"type": "user", "timestamp": "2026-11-13T12:02:36.000Z", "cwd": "C:\\w", "entrypoint": "cli",
+         "message": {"role": "user", "content": "嗨"}},
+        {"type": "assistant", "timestamp": "2026-11-13T12:03:00.000Z", "message": {"role": "assistant", "content": "好"}},
+    ]) + "\n", "utf-8")
+    assert _head_info(f)["first_ts"] == "2026-11-13T12:02:36.000Z"

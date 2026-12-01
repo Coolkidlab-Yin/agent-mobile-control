@@ -8,7 +8,8 @@ def test_registry_reads_fork_and_side_session_parents(tmp_path, monkeypatch):
     d.mkdir(parents=True)
     files = {
         "local_p": {"cliSessionId": "cli-p", "title": "父對話"},
-        "local_f": {"cliSessionId": "cli-f", "title": "父對話 (fork)", "forkedFromSessionId": "local_p"},
+        "local_f": {"cliSessionId": "cli-f", "title": "父對話 (fork)", "forkedFromSessionId": "local_p",
+                    "createdAt": 1794000000000},
         "local_u": {"cliSessionId": "cli-u", "spawnedFrom": {"sessionId": "local_p", "userFork": True}},
         "local_s": {"cliSessionId": "cli-s", "spawnedFrom": {"sessionId": "local_p", "sideSession": True}},
     }
@@ -22,6 +23,8 @@ def test_registry_reads_fork_and_side_session_parents(tmp_path, monkeypatch):
     assert (reg["cli-f"]["parent"], reg["cli-f"]["kind"]) == ("local_p", "fork")
     assert (reg["cli-u"]["parent"], reg["cli-u"]["kind"]) == ("local_p", "fork")
     assert (reg["cli-s"]["parent"], reg["cli-s"]["kind"]) == ("local_p", "side")
+    # 分出那一刻（手機分辨同名對話用）：分支紀錄檔會複製父對話的舊訊息，所以開始時間要看登錄檔的 createdAt
+    assert (reg["cli-f"]["created"], reg["cli-p"]["created"]) == (1794000000.0, 0)
 
 
 def test_registry_remembers_which_desktop_session_each_transcript_belonged_to(tmp_path, monkeypatch):

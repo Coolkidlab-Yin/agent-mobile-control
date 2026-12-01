@@ -160,7 +160,8 @@ def load_snapshot():
                 "sessions": {sid: {"title": r["title"], "archived": r["archived"],
                                    "cwd": r["cwd"], "last": r["last"], "local_id": r["local_id"],
                                    "renamed": r.get("renamed", False),
-                                   "parent": r.get("parent", ""), "kind": r.get("kind", "")}
+                                   "parent": r.get("parent", ""), "kind": r.get("kind", ""),
+                                   "created": r.get("created", 0)}
                              for sid, r in reg.items()}}
     empty = {"generated_at": 0, "sessions": {}}
     try:
@@ -209,6 +210,7 @@ def _file_infos():
                         "entry": head["entry"] or "cli",
                         "custom_title": head["custom_title"],
                         "compacted": head["compacted"],
+                        "started_epoch": _iso_epoch(head.get("first_ts")),
                         "preview": tail["preview"],
                         "last_role": tail["role"],
                         "last_tail": tail["tail"],
@@ -377,6 +379,7 @@ def _merge_compact_generations(infos, live=frozenset()):
         live_gen = next((g for g in gen_list if g["sid"] in live), None)
         newest = dict(live_gen or gen_list[0])
         newest["generations"] = len(gen_list)
+        newest["started_epoch"] = min((g["started_epoch"] for g in gen_list if g.get("started_epoch")), default=None)
         newest["gen_sids"] = [g["sid"] for g in gen_list]
         out.append(newest)
     return out
@@ -481,6 +484,9 @@ def scan_rooms(show_all=False):
         if reg:
             room["_local"], room["_parent"], room["_desk"] = reg.get("local_id"), reg.get("parent"), reg.get("title", "")
             room["child_kind"] = reg.get("kind") or ""   # fork（手動分出）／side（旁開的子任務）
+            if reg.get("created"):
+                # 桌面分支的紀錄檔會把父對話的舊訊息一起複製過來，檔頭時間是父對話的；登錄檔的建立時間才是分出那一刻
+                room["started_epoch"] = reg["created"]
         rooms.append(room)
 
     for extra in codex_rooms() + api_rooms():
@@ -513,6 +519,8 @@ def scan_rooms(show_all=False):
         if cur and cur is not room:
             cur["gen_sids"] = (cur.get("gen_sids") or [cur["sid"]]) + (room.get("gen_sids") or [room["sid"]])
             cur["generations"] = len(cur["gen_sids"])
+            if room.get("started_epoch") and not cur.get("child_kind"):   # /clear 前的舊段落更早開始
+                cur["started_epoch"] = min(cur.get("started_epoch") or room["started_epoch"], room["started_epoch"])
             rooms.remove(room)
     reg_titles = {s.get("local_id"): s.get("title", "") for s in sessions.values() if s.get("local_id")}
     for room in rooms:

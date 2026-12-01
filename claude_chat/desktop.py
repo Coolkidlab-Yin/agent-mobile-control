@@ -106,6 +106,7 @@ def desktop_registry():
                 "renamed": d.get("titleSource") == "user",   # 使用者在桌面改過名：手機要跟著換
                 "parent": fork or spawned.get("sessionId") or "",
                 "kind": "fork" if fork else "side" if spawned.get("sessionId") else "",
+                "created": (d["createdAt"] / 1000.0) if isinstance(d.get("createdAt"), (int, float)) else 0,
             }
             _desktop_reg_files[key] = (st.st_mtime_ns, st.st_size, cli, entry)
             out[cli] = entry

@@ -15,7 +15,10 @@ let toolChips = {};          // tool_use_id -> chip element
 let typingEl = null;
 let roomsTimer = null;
 let serverInfo = {};         // /api/health 的結果（桌面 app 有沒有裝、同步方式）
-api("/api/health").then((h) => { serverInfo = h; }).catch(() => {});
+api("/api/health").then((h) => {
+  serverInfo = h;
+  if (current) $("#btn-chat-desktop").classList.toggle("hidden", !canOpenDesktop(current));   // 先開了對話才拿到 health 的情況
+}).catch(() => {});
 
 const mode = () => localStorage.getItem("cc-mode") || "auto";
 const modelPick = () => localStorage.getItem("cc-model") || "default";
@@ -74,8 +77,9 @@ const effEffort = () => roomOv("effort") || effortPick();
 // 模型清單（唯一來源；server.py 的 MODELS 要對得上 key）。short 給右上角按鈕，name/desc 給設定頁。
 const MODEL_LIST = [
   { key: "default",  short: "預設",       name: "預設",       desc: "跟著電腦上目前的設定走，不特別指定。" },
-  { key: "fable",    short: "Fable 5.1",  name: "Fable 5.1",  desc: "目前最聰明也最貴，留給真的很難的任務。" },
-  { key: "fable5",   short: "Fable 5",    name: "Fable 5",    desc: "上一版 Fable，一樣貴，5.1 出來後通常沒必要選它。" },
+  { key: "fable52",  short: "Fable 5.2",  name: "Fable 5.2",  desc: "目前最聰明也最貴，留給真的很難的任務。" },
+  { key: "fable",    short: "Fable 5.1",  name: "Fable 5.1",  desc: "上一版 Fable，一樣貴，5.2 出來後通常沒必要選它。" },
+  { key: "fable5",   short: "Fable 5",    name: "Fable 5",    desc: "更早的 Fable，想比對新舊表現時用。" },
   { key: "opus55",   short: "Opus 5.5",   name: "Opus 5.5",   desc: "最新的 Opus，比 Opus 5 便宜；預設想得比較少，要它認真就把思考力度調高。" },
   { key: "opus",     short: "Opus 5",     name: "Opus 5",     desc: "聰明的主力，日常大部分工作用它。" },
   { key: "opus48",   short: "Opus 4.8",   name: "Opus 4.8",   desc: "舊一代 Opus，想比對新舊表現時用。" },

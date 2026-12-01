@@ -132,7 +132,7 @@ def _head_info(path):
     第一句提問是使用者當下講的那句話，拿來當標題會變成滿滿的自言自語。
     """
     info = {"cwd": None, "title": "", "entry": None,
-            "custom_title": "", "compacted": False}
+            "custom_title": "", "compacted": False, "first_ts": None}
     try:
         with open(path, "rb") as f:
             data = f.read(HEAD_BYTES)
@@ -144,6 +144,8 @@ def _head_info(path):
         rec = _loads(line)
         if not rec:
             continue
+        if info["first_ts"] is None and isinstance(rec.get("timestamp"), str):
+            info["first_ts"] = rec["timestamp"]   # 開始時間：手機分辨同名對話用
         if info["cwd"] is None and isinstance(rec.get("cwd"), str):
             info["cwd"] = rec["cwd"]
         if info["entry"] is None and isinstance(rec.get("entrypoint"), str):
@@ -162,7 +164,7 @@ def _head_info(path):
             t = _text_of((rec.get("message") or {}).get("content"))
             if t and not _is_meta_user(rec, t):
                 first_user = _clean_title(t)
-        if info["cwd"] and info["entry"] and info["custom_title"] and info["compacted"]:
+        if info["cwd"] and info["entry"] and info["custom_title"] and info["compacted"] and info["first_ts"]:
             break
     info["title"] = info["custom_title"] or first_q or first_user
     return info

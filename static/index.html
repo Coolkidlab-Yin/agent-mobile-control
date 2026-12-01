@@ -11,7 +11,7 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/style.css?v=m21">
+<link rel="stylesheet" href="/static/style.css?v=m25">
 </head>
 <body>
 
@@ -25,6 +25,9 @@
     <select id="proj-select" class="proj-select" aria-label="選專案"><option value="全部">全部專案</option></select>
   </header>
   <div id="pane-home" class="pane">
+    <div class="search-wrap home-search-wrap">
+      <input id="home-search" type="search" placeholder="搜尋對話（名字、內容）…" autocomplete="off">
+    </div>
     <div id="home-tabs" class="home-tabs">
       <button data-v="todo" class="on">待處理<i>0</i></button>
       <button data-v="running">執行中<i>0</i></button>
@@ -58,6 +61,7 @@
       <div id="chat-title" class="bar-title small">—</div>
       <div id="chat-sub" class="bar-sub">—</div>
     </div>
+    <button id="btn-chat-desktop" class="icon-btn hidden" data-icon="monitor" title="在桌面 App 開啟" aria-label="在桌面 App 開啟"></button>
     <button id="btn-room" class="model-btn">預設</button>
   </header>
   <div id="ctx-bar" class="ctx-bar hidden">
@@ -234,6 +238,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=m27"></script>
+<script src="/static/app.js?v=m28"></script>
 </body>
 </html>

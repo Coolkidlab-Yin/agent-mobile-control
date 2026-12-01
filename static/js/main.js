@@ -4,6 +4,7 @@
 
 /* ---------- 啟動 ---------- */
 $("#search").addEventListener("input", renderRooms);
+$("#home-search").addEventListener("input", renderHome);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   // 人在聊天室裡就不抓首頁（關房時會抓）；回前景不整份重載歷史，正在往上看的位置不會被拉到底

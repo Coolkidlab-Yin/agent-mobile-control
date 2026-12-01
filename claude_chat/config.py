@@ -169,6 +169,7 @@ BUSY_WINDOW = 15.0   # jsonl 幾秒內有寫入就當「桌面正在工作」
 
 # key 是手機 UI 存的短名；值是 CLI --model 認得的完整 ID。清單與說明在 static/js/state.js 的 MODEL_LIST，兩邊要一起改。
 MODELS = {
+    "fable52": "claude-fable-5-2",
     "fable": "claude-fable-5-1",
     "fable5": "claude-fable-5",
     "opus55": "claude-opus-5-5",

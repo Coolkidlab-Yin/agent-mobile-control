@@ -23,6 +23,8 @@ function ago(epoch) {
 
 function renderHome() {
   const pool = projFilter === "全部" ? rooms : rooms.filter((r) => r.project_name === projFilter);
+  const q = $("#home-search").value.trim().toLowerCase();
+  if (q) return renderHomeSearch(pool, q);
   // 分頁上的數字跟底下的卡片用同一份資料算，選了專案數字就跟著縮
   const counts = { todo: 0, running: 0, done: 0 };
   for (const r of pool) if (r.section in counts) counts[r.section]++;
@@ -64,7 +66,30 @@ function renderHome() {
     bar.onclick = openInbox;
     homeListEl.appendChild(bar);
   }
-  for (const [r, depth] of nestForks(shown)) homeListEl.appendChild(homeCard(r, depth));
+  const inList = new Set(shown.map((r) => r.sid)), isDup = dupTitles(shown);
+  for (const [r, depth] of nestForks(shown)) homeListEl.appendChild(homeCard(r, depth, inList, isDup(r)));
+}
+
+/* 工作台搜尋：不分待處理／執行中／已完成，標題、預覽、專案、父對話名字就地比對，再加上伺服器的全文搜尋（對話內容）命中；
+   每張卡標出它在哪個分頁。全文搜尋跟「活動」頁共用 scheduleSearch（rooms.js）。 */
+const HOME_SEARCH_MAX = 60;
+function renderHomeSearch(pool, q) {
+  if (searchHits.q !== q) scheduleSearch(q);
+  const hits = searchHits.q === q ? searchHits.map : {};
+  let found = pool.filter((r) => hits[r.sid] ||
+    [r.title, r.preview, r.note, r.project_name, r.parent_title].join(" ").toLowerCase().includes(q));
+  found.sort((a, b) => (b.last_epoch || 0) - (a.last_epoch || 0));
+  found = found.map((r) => {
+    const h = hits[r.sid];
+    return h && h.hits.length ? Object.assign({}, r, { note: "", preview: "找到：" + (h.hits[0].role === "user" ? "你：" : "") + h.hits[0].snippet }) : r;
+  });
+  const waitingServer = q.length >= 2 && searchHits.q !== q;
+  homeListEl.innerHTML = '<div class="empty-hint search-hint">' +
+    (found.length ? "搜尋「" + esc(q) + "」：" + found.length + " 個對話" + (found.length > HOME_SEARCH_MAX ? "，先列最近 " + HOME_SEARCH_MAX + " 個" : "")
+                  : waitingServer ? "搜尋對話內容中…" : "沒有符合的對話") +
+    (waitingServer && found.length ? "（還在找對話內容）" : "") + "</div>";
+  const shown = found.slice(0, HOME_SEARCH_MAX), inList = new Set(shown.map((r) => r.sid)), isDup = dupTitles(shown);
+  for (const r of shown) homeListEl.appendChild(homeCard(r, 0, inList, isDup(r), true));
 }
 
 /* 一次清完：/api/pending 的卡（桌面授權、桌面選擇題、手機工作的授權與提問）依時間排好，就地作答；
@@ -95,7 +120,7 @@ async function openInbox() {
   }
 }
 
-function homeCard(r, depth) {
+function homeCard(r, depth, inList, dup, showSection) {
   const el = document.createElement("div");
   el.className = "hcard" + (r.badge_kind && r.badge_kind !== "none" ? " k-" + r.badge_kind : "") + (depth ? " child" : "");
   el.dataset.sid = r.sid;
@@ -103,7 +128,8 @@ function homeCard(r, depth) {
   const initial = (r.project_name || "?").slice(0, 1).toUpperCase();
   const body = r.note || r.preview || "";
   const tags =
-    forkTag(r, depth) +
+    (showSection && SECTION_NAME[r.section] ? '<span class="tag sec">' + SECTION_NAME[r.section] + "</span>" : "") +
+    forkCountTag(r) +
     (r.live ? '<span class="tag live">桌機開著</span>' : "") +
     (eng !== "claude" ? '<span class="tag eng">' + esc(ENGINE_NAME[eng] || eng) + "</span>" : "") +
     (eng === "claude" && r.app && !r.desktop ? '<span class="tag phone">只在手機</span>' : "") +
@@ -113,8 +139,9 @@ function homeCard(r, depth) {
     '<div class="hc-head">' +
       '<div class="hc-icon' + (eng !== "claude" ? " eng-" + eng : "") + '" style="--h:' + hueFor(r.project_name) + '">' +
         esc(eng === "claude" ? initial : (ENGINE_ICON[eng] || "?")) + "</div>" +
-      '<div class="hc-main"><div class="hc-title">' + esc(r.title || "新聊天室") + "</div>" +
-        '<div class="hc-meta">' + esc(r.project_name || "") + " · " + esc(ago(r.last_epoch)) + "更新</div></div>" +
+      '<div class="hc-main">' + forkLine(r, inList) + '<div class="hc-title">' + esc(r.title || "新聊天室") + "</div>" +
+        '<div class="hc-meta">' + esc(r.project_name || "") + " · " + (dup || r.child_kind ? esc(startedText(r)) + " · " : "") +
+        esc(ago(r.last_epoch)) + "更新</div></div>" +
       (r.badge ? '<span class="badge ' + esc(r.badge_kind) + '">' + esc(r.badge) + "</span>" : "") +
     "</div>" +
     (body ? '<div class="hc-body' + (r.note ? "" : " dim") + '">' + esc(body) + "</div>" : "") +
@@ -122,8 +149,19 @@ function homeCard(r, depth) {
     (tags ? '<div class="hc-tags">' + tags + "</div>" : "") +
     (cta ? '<div class="hc-actions"><button class="hc-cta">' + cta + "</button>" +
            (r.badge_kind === "next" ? '<button class="hc-ack">沒事了</button>' : "") + "</div>" : "");
-  el.onclick = () => openRoom(r);
-  el.oncontextmenu = (e) => { e.preventDefault(); openActions(r); };
+  // iOS 長按不會觸發 contextmenu，自己計時（同 rooms.js）；手指移動就當捲動取消
+  let lp = null, lpFired = false, lx = 0, ly = 0;
+  el.addEventListener("pointerdown", (e) => {
+    lpFired = false; lx = e.clientX; ly = e.clientY;
+    lp = setTimeout(() => { lpFired = true; openActions(r); }, 550);
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (Math.abs(e.clientX - lx) > 10 || Math.abs(e.clientY - ly) > 10) clearTimeout(lp);
+  });
+  ["pointerup", "pointercancel"].forEach((t) => el.addEventListener(t, () => clearTimeout(lp)));
+  el.onclick = () => { if (lpFired) { lpFired = false; return; } openRoom(r); };
+  el.oncontextmenu = (e) => { e.preventDefault(); if (!lpFired) openActions(r); };
+  bindForkLine(el);
   const chg = el.querySelector(".hc-changes");
   if (chg) chg.onclick = (e) => { e.stopPropagation(); openChanges(r); };
   const ack = el.querySelector(".hc-ack");
