@@ -1,5 +1,102 @@
-"""桌面 app 登錄檔：子對話的父對話、改名來源、/clear 前後紀錄檔的對照。"""
+"""桌面 app 登錄檔：子對話的父對話、改名來源、/clear 前後紀錄檔的對照。
+深層連結：claude:// 登錄指著被自動更新刪掉的舊版 exe 時，要改走安裝根目錄的啟動器。"""
+import sys
+
+import pytest
+
 from claude_chat import desktop as D
+
+URL ="claude://resume?session=eeeeeeee-0000-0000-0000-000000000009"
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    # 絕不能真的叫起桌面 app：startfile 與 Popen 都換成只記錄
+    box = {"startfile": [], "popen": []}
+    monkeypatch.setattr(D.os, "startfile", lambda u: box["startfile"].append(u), raising=False)
+    monkeypatch.setattr(D.subprocess, "Popen", lambda args: box["popen"].append(args))
+    return box
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="解析的是 Windows 路徑")
+@pytest.mark.parametrize("value, want", [
+    (r'"C:\Apps\Claude\app-1.2.3\claude.exe" "%1"', r"C:\Apps\Claude\app-1.2.3\claude.exe"),   # 安裝程式寫的標準格式
+    (r"C:\Apps\Claude\claude.exe %1", r"C:\Apps\Claude\claude.exe"),                            # 沒引號、路徑沒空白
+    (r"C:\Program Files\Claude\claude.exe %1", None),   # 沒引號又有空白：只切得到 C:\Program，不能拿它當依據
+    ('"" "%1"', None),                                   # 空引號：會變成相對路徑
+    ("claude.exe %1", None),                             # 相對路徑
+    ("", None),
+])
+def test_registered_exe_parsing_only_trusts_an_absolute_exe_path(monkeypatch, value, want):
+    """登錄值讀不準就回 None（→ 照舊交給系統開）：猜錯路徑會把「能開」變成「報找不到」，甚至去跑別的 claude.exe。"""
+    class Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    fake = type("W", (), {"HKEY_CURRENT_USER": 1, "OpenKey": staticmethod(lambda *a: Key()),
+                          "QueryValue": staticmethod(lambda k, n: value)})
+    monkeypatch.setitem(sys.modules, "winreg", fake)   # 不讀真的登錄
+    got = D._win_registered_exe()
+    assert (str(got) if got else None) == want
+
+
+def test_registered_exe_missing_key_is_none(monkeypatch):
+    def boom(*a):
+        raise OSError("沒有這個登錄")
+    monkeypatch.setitem(sys.modules, "winreg", type("W", (), {"HKEY_CURRENT_USER": 1, "OpenKey": staticmethod(boom)}))
+    assert D._win_registered_exe() is None
+
+
+def test_registered_exe_present_uses_protocol(tmp_path, monkeypatch, calls):
+    exe = tmp_path / "app-2.0" / "claude.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+    monkeypatch.setattr(D, "_win_registered_exe", lambda: exe)
+    D._win_open_url(URL)
+    assert calls == {"startfile": [URL], "popen": []}
+
+
+def test_no_registration_still_uses_protocol(monkeypatch, calls):
+    monkeypatch.setattr(D, "_win_registered_exe", lambda: None)   # 讀不到登錄：照舊交給系統處理
+    D._win_open_url(URL)
+    assert calls == {"startfile": [URL], "popen": []}
+
+
+def test_stale_registration_falls_back_to_stub(tmp_path, monkeypatch, calls):
+    (tmp_path / "claude.exe").write_bytes(b"")          # 安裝根目錄的啟動器
+    stale = tmp_path / "app-1.0" / "claude.exe"          # 舊版資料夾已被刪
+    monkeypatch.setattr(D, "_win_registered_exe", lambda: stale)
+    D._win_open_url(URL)
+    assert calls["startfile"] == []
+    assert calls["popen"] == [[str(tmp_path / "claude.exe"), URL]]
+
+
+def test_stale_and_no_stub_raises(tmp_path, monkeypatch, calls):
+    monkeypatch.setattr(D, "_win_registered_exe", lambda: tmp_path / "app-1.0" / "claude.exe")
+    with pytest.raises(FileNotFoundError):
+        D._win_open_url(URL)
+    assert calls == {"startfile": [], "popen": []}
+
+
+def test_desktop_open_on_windows_goes_through_the_stale_registration_check(monkeypatch, calls):
+    """「在桌面 App 打開」在 Windows 一定要走 _win_open_url：直接 startfile 的話，登錄指著舊版時就報找不到應用程式。"""
+    sid = "eeeeeeee-0000-0000-0000-000000000009"
+    opened = []
+    monkeypatch.setattr(D.sys, "platform", "win32")
+    monkeypatch.setattr(D, "desktop_app_available", lambda: True)
+    monkeypatch.setattr(D, "_win_open_url", opened.append)
+    monkeypatch.setattr(D, "desktop_registry", lambda: {})
+    assert D.desktop_open(sid) == "imported"       # 桌面還沒登記：匯進去
+    monkeypatch.setattr(D, "desktop_registry", lambda: {sid: {"local_id": "local_abc"}})
+    assert D.desktop_open(sid) == "opened"         # 已登記：只切過去
+    assert opened == [URL, "claude://code/continue?session=local_abc"]
+    assert calls == {"startfile": [], "popen": []}
+    with pytest.raises(ValueError):
+        D.desktop_open("../not-a-session-id")      # 格式不對的 id 不會被拼進網址
+    assert len(opened) == 2
 
 
 def test_registry_reads_fork_and_side_session_parents(tmp_path, monkeypatch):

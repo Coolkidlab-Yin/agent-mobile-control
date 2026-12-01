@@ -136,6 +136,36 @@ def desktop_app_available():
     return False
 
 
+def _win_registered_exe():
+    """claude:// 登錄的那支 exe 路徑；讀不到回 None。"""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\claude\shell\open\command") as k:
+            cmd = winreg.QueryValue(k, None)
+    except OSError:
+        return None
+    m = re.match(r'\s*"([^"]+)"', cmd) or re.match(r"\s*(\S+)", cmd)
+    exe = Path(m.group(1)) if m else None
+    # 解析不出「一支絕對路徑的 .exe」就當讀不到（沒加引號又含空白會被切成 C:\Program、空引號會變相對路徑）：
+    # 照舊交給系統處理，不拿猜錯的路徑去判斷「舊版被刪了」
+    return exe if exe and exe.is_absolute() and exe.suffix.lower() == ".exe" else None
+
+
+def _win_open_url(url):
+    # 桌面 app（Squirrel 安裝）自動更新後會刪掉舊的 app-<版本> 資料夾，但 claude:// 登錄有時還指著舊版，
+    # startfile 就報「找不到應用程式」。登錄的 exe 不在時，改走安裝根目錄那支不跟版本走的
+    # 啟動器 claude.exe，它會把參數轉給目前的版本。
+    exe = _win_registered_exe()
+    if exe is None or exe.exists():
+        os.startfile(url)  # noqa: S606 - 交給系統的協定處理器（桌面 app）
+        return
+    stub = exe.parent.parent / "claude.exe"
+    if not stub.exists():
+        raise FileNotFoundError(f"桌面 app 的 claude:// 登錄指向不存在的 {exe}，也找不到啟動器 {stub}")
+    # url 一律以 claude:// 開頭，可變的部分只有驗過格式的 sid 或桌面登錄檔的 local_id；list 形式、不經 shell
+    subprocess.Popen([str(stub), url])  # noqa: S603
+
+
 def desktop_open(sid):
     """把一個 CLI session 匯進桌面 app 並切過去；已經在登錄裡的就只是切過去。
     回 'imported' / 'opened' / 'unavailable'。"""
@@ -149,7 +179,7 @@ def desktop_open(sid):
     else:
         url = f"claude://resume?session={sid}"
     if sys.platform == "win32":
-        os.startfile(url)  # noqa: S606 - 交給系統的協定處理器（桌面 app）
+        _win_open_url(url)
     else:
         subprocess.Popen(["open", url])
     _desktop_reg_cache["at"] = 0.0
