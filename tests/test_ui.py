@@ -306,6 +306,7 @@ def test_home_pending_question_shows_in_todo_with_badge_and_cta(page, server):
     perm_id = r.json()["perm_id"]
     page.reload()
     expect(page.locator("#home-tabs button[data-v='todo'] i")).to_have_text("1")
+    expect(page.locator("#home-tabs button[data-v='todo'] i")).to_have_class(re.compile(r"\bhot\b"))   # 有卡片在等才亮
     card = page.locator(".hcard.k-ask").first
     expect(card.locator(".badge")).to_have_text("等你回答")
     expect(card.locator(".hc-body")).to_have_text(QUESTION)
@@ -1023,6 +1024,7 @@ def test_rooms_touched_in_the_last_day_sit_in_todo_until_dismissed(page, monkeyp
     page.reload()
     page.locator("#home-tabs button[data-v='todo']").click()
     expect(page.locator("#home-tabs button[data-v='todo'] i")).to_have_text("2")
+    expect(page.locator("#home-tabs button[data-v='todo'] i")).not_to_have_class(re.compile(r"\bhot\b"))   # 沒有卡片在等：不亮
     expect(page.locator(".hcard .hc-title")).to_have_text(["剛跑完沒在問", "剛跑完在問"])   # 兩天前的問句不留
     plain = page.locator(".hcard", has_text="剛跑完沒在問")
     expect(plain.locator(".badge")).to_have_text("24 小時內")

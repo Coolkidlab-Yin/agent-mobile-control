@@ -28,11 +28,13 @@ function renderHome() {
   // 分頁上的數字跟底下的卡片用同一份資料算，選了專案數字就跟著縮
   const counts = { todo: 0, running: 0, done: 0 };
   for (const r of pool) if (r.section in counts) counts[r.section]++;
+  // 待處理的數字只在「有卡片在等你回答或授權」時亮：24 小時內動過的對話都算待處理，數字大於 0 不代表有事要你做
+  const cardsWaiting = pool.some((r) => r.n_pending > 0);
   $("#home-tabs").querySelectorAll("button").forEach((b) => {
     b.classList.toggle("on", b.dataset.v === homeTab);
     const i = b.querySelector("i");
     i.textContent = counts[b.dataset.v] || 0;
-    i.classList.toggle("hot", b.dataset.v === "todo" && counts.todo > 0);
+    i.classList.toggle("hot", b.dataset.v === "todo" && cardsWaiting);
   });
   // 已完成一律只看一個專案：全部專案倒在一起幾十張太多，沒有專案時改放各專案的按鈕，一點就切
   if (homeTab === "done" && projFilter === "全部" && counts.done) {

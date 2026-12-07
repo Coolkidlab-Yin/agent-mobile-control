@@ -245,7 +245,7 @@ A few constants in `claude_chat/config.py` are also worth knowing: `PORT` (8899)
 
 The app opens on a **Workbench** instead of the chat list, built around the question *what needs me right now?* (`GET /api/home`):
 
-- **To-do / Running / Done** tabs, each with a count. A card per session shows the project, how long ago it was updated, a badge, and either the last line or a one-line status.
+- **To-do / Running / Done** tabs, each with a count. The To-do count is highlighted only while a question or permission card is waiting for you, not merely because recent sessions are listed there. A card per session shows the project, how long ago it was updated, a badge, and either the last line or a one-line status.
 - Badges only come from signals the server actually has, never from guesses: *waiting for you* (a question or permission card whose waiter is still alive), *running* (a phone-started run, the observer mod reporting an active turn, or the transcript written to within 15 s), *done* / *failed* / *unknown* (the last run recorded in `state.sqlite`). A session with no run record gets no badge — it is not invented.
 - The header shows the phone↔server link honestly: `Connected · synced 16:42`, turning amber after a minute without fresh data and red when a fetch fails. That is the connection layer, not the desktop's state.
 - The project dropdown (native `<select>`, so iOS shows its own picker) filters every tab and is remembered. **Done** always shows a single project: with *All projects* selected it shows one button per project (with counts) instead of dumping every finished session.
