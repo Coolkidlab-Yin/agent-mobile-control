@@ -280,7 +280,7 @@ def test_home_opens_on_workbench_with_three_tabs_and_the_room_under_done(page):
     expect(page.locator("#list-title")).to_have_text("工作台")
     expect(page.locator("#home-tabs button")).to_have_count(3)
     expect(page.locator("#home-tabs button.on")).to_have_attribute("data-v", "todo")
-    expect(page.locator("#home-list .empty-hint")).to_have_text("沒有在等你的事")
+    expect(page.locator("#home-list .empty-hint")).to_have_text("沒有在等你的事，24 小時內也沒有動過的對話")
     expect(page.locator("#home-conn")).to_contain_text("已連線")
     page.locator("#home-tabs button[data-v='done']").click()
     # 「全部專案」時已完成不倒卡片，放各專案的按鈕；點了就等於在下拉選單選那個專案
@@ -727,7 +727,7 @@ def test_fork_in_another_tab_says_where_its_parent_is_and_opens_it(page, monkeyp
                 app=False, desktop=True, archived=False, child_kind="")
     fake = [dict(base, sid="s-kid2", title="分出來的", last_epoch=now, running=True, parent_sid="s-old",
                  parent_title="老對話", child_kind="fork", started_epoch=now - 60),
-            dict(base, sid="s-old", title="老對話", last_epoch=now - 9000, running=False)]
+            dict(base, sid="s-old", title="老對話", last_epoch=now - 2 * 86400, running=False)]
     monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
     page.reload()
     page.locator("#home-tabs button[data-v='running']").click()
@@ -762,7 +762,7 @@ def test_workbench_search_finds_by_name_and_content_across_tabs(page, monkeypatc
     base = dict(slug="C--work-ui", project_name="uiproj", preview="", busy=False, live=False, engine="claude",
                 app=False, desktop=True, archived=False, child_kind="")
     fake = [dict(base, sid="s-run", title="翻譯擴充功能", last_epoch=now, running=True),
-            dict(base, sid="s-done", title="舊的翻譯工作", last_epoch=now - 9000, running=False),
+            dict(base, sid="s-done", title="舊的翻譯工作", last_epoch=now - 2 * 86400, running=False),
             dict(base, sid="s-other", title="完全無關", last_epoch=now - 100, running=True)]
     monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
     monkeypatch.setattr(A, "search_rooms", lambda q, show_all=False: {"q": q, "rooms": [
@@ -1008,3 +1008,30 @@ def test_desktop_button_hidden_when_desktop_app_absent(page):
     _fixed_health(page, desktop_app=False, desktop_sync="auto")
     _home_card(page).click()
     expect(page.locator("#btn-chat-desktop")).to_be_hidden()
+
+
+def test_rooms_touched_in_the_last_day_sit_in_todo_until_dismissed(page, monkeypatch):
+    """待處理＝24 小時內動過的對話（不管最後一句像不像在等你）；卡片上有「沒事了」，按了就進已完成。"""
+    from claude_chat import api as A
+    now = time.time()
+    base = dict(slug="C--work-ui", project_name="uiproj", preview="", running=False, busy=False, live=False,
+                engine="claude", app=False, desktop=True, archived=False, child_kind="", last_role="ai")
+    fake = [dict(base, sid="s-plain", title="剛跑完沒在問", last_epoch=now - 3600, last_tail="都改好了。"),
+            dict(base, sid="s-ask", title="剛跑完在問", last_epoch=now - 7200, last_tail="都改好了。要推上去嗎？"),
+            dict(base, sid="s-old", title="兩天前的", last_epoch=now - 2 * 86400, last_tail="要推上去嗎？")]
+    monkeypatch.setattr(A, "scan_rooms", lambda show_all=False: [dict(r) for r in fake])
+    page.reload()
+    page.locator("#home-tabs button[data-v='todo']").click()
+    expect(page.locator("#home-tabs button[data-v='todo'] i")).to_have_text("2")
+    expect(page.locator(".hcard .hc-title")).to_have_text(["剛跑完沒在問", "剛跑完在問"])   # 兩天前的問句不留
+    plain = page.locator(".hcard", has_text="剛跑完沒在問")
+    expect(plain.locator(".badge")).to_have_text("24 小時內")
+    expect(plain.locator(".hc-cta")).to_have_count(0)
+    expect(page.locator(".hcard", has_text="剛跑完在問").locator(".badge")).to_have_text("等你回話")
+    plain.locator(".hc-ack").click()
+    expect(page.locator(".hcard .hc-title")).to_have_text(["剛跑完在問"])
+    expect(page.locator("#home-tabs button[data-v='todo'] i")).to_have_text("1")
+    expect(page.locator("#screen-chat")).to_have_class(re.compile(r"hidden-right"))   # 按「沒事了」不會順便開房間
+    page.locator("#home-tabs button[data-v='done']").click()
+    page.locator(".proj-pick-btn").click()
+    expect(page.locator(".hcard .hc-title")).to_have_text(["剛跑完沒在問", "兩天前的"])

@@ -233,5 +233,5 @@ def prune(days=7):
     _q("DELETE FROM messages WHERE created<?", (cut,))
     # 七天前看到的測試：太晚的本來就不記指紋，刪了下次看到只會記成「沒有指紋」
     _q("DELETE FROM test_runs WHERE seen<?", (cut,))
-    # 按到七天前的「沒事了」：最後一句比七天還舊的房本來就不列「等你回話」（home.NEXT_WINDOW），這筆已經用不到
+    # 按到七天前的「沒事了」：超過一天沒動的房本來就不在待處理（home.RECENT_WINDOW），這筆已經用不到
     _q("DELETE FROM acks WHERE upto<?", (cut,))

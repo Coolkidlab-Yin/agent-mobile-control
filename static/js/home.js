@@ -9,7 +9,7 @@ let homeTab = localStorage.getItem("cc-home-tab") || "todo";
 let listTab = "home";        // home（工作台）／all（全部對話）
 const HOME_STALE_MS = 60000; // 兩個輪詢週期沒拿到新資料＝可能過期
 const homeListEl = $("#home-list");
-const TAB_EMPTY = { todo: "沒有在等你的事", running: "現在沒有在跑的工作", done: "還沒有紀錄" };
+const TAB_EMPTY = { todo: "沒有在等你的事，24 小時內也沒有動過的對話",running: "現在沒有在跑的工作", done: "還沒有紀錄" };
 
 function ago(epoch) {
   if (!epoch) return "";
@@ -135,6 +135,8 @@ function homeCard(r, depth, inList, dup, showSection) {
     (eng === "claude" && r.app && !r.desktop ? '<span class="tag phone">只在手機</span>' : "") +
     (r.archived ? '<span class="tag arch">封存</span>' : "");
   const cta = r.badge_kind === "ask" ? "去回答" : r.badge_kind === "perm" ? "去授權" : r.badge_kind === "next" ? "去回話" : "";
+  // 24 小時內動過的對話都在待處理（不管最後一句像不像在等你）：都給「沒事了」提前收進已完成
+  const ackable = r.badge_kind === "next" || r.badge_kind === "recent";
   el.innerHTML =
     '<div class="hc-head">' +
       '<div class="hc-icon' + (eng !== "claude" ? " eng-" + eng : "") + '" style="--h:' + hueFor(r.project_name) + '">' +
@@ -147,8 +149,8 @@ function homeCard(r, depth, inList, dup, showSection) {
     (body ? '<div class="hc-body' + (r.note ? "" : " dim") + '">' + esc(body) + "</div>" : "") +
     (r.changes ? '<button class="hc-changes">' + changesLine(r.changes) + " ›</button>" : "") +
     (tags ? '<div class="hc-tags">' + tags + "</div>" : "") +
-    (cta ? '<div class="hc-actions"><button class="hc-cta">' + cta + "</button>" +
-           (r.badge_kind === "next" ? '<button class="hc-ack">沒事了</button>' : "") + "</div>" : "");
+    (cta || ackable ? '<div class="hc-actions">' + (cta ? '<button class="hc-cta">' + cta + "</button>" : "") +
+           (ackable ? '<button class="hc-ack">沒事了</button>' : "") + "</div>" : "");
   // iOS 長按不會觸發 contextmenu，自己計時（同 rooms.js）；手指移動就當捲動取消
   let lp = null, lpFired = false, lx = 0, ly = 0;
   el.addEventListener("pointerdown", (e) => {
@@ -166,7 +168,7 @@ function homeCard(r, depth, inList, dup, showSection) {
   if (chg) chg.onclick = (e) => { e.stopPropagation(); openChanges(r); };
   const ack = el.querySelector(".hc-ack");
   if (ack) ack.onclick = async (e) => {
-    // 「等你回話」是從最後一句猜的；按了就記到伺服器，這句以前的不再算，之後有新回覆會再出現
+    // 按了就記到伺服器：這一句以前的不再算，卡片進已完成；之後這個對話又動過會再回到待處理
     e.stopPropagation();
     ack.disabled = true;
     try {

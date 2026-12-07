@@ -2,7 +2,8 @@
 from claude_chat import home as H
 
 NOW = 1_800_000_000.0
-ROOM = {"sid": "s1", "slug": "p", "title": "t", "project_name": "P", "last_epoch": NOW - 100, "preview": "最後一句"}
+# 預設是三天前動過的房：不會因為「24 小時內動過」進待處理，各測試自己要的訊號才看得出來
+ROOM = {"sid": "s1", "slug": "p", "title": "t", "project_name": "P", "last_epoch": NOW - 3 * 86400, "preview": "最後一句"}
 
 
 def cls(room=None, pending=(), last_run=None, obs=None):
@@ -51,13 +52,18 @@ def test_done_badge_only_for_a_recent_successful_run():
     assert cls(last_run={"status": "ended", "ok": 1, "ended": NOW - H.DONE_WINDOW - 1}) == ("done", "", "none", "")
 
 
-def test_last_reply_that_asks_something_waits_in_todo_until_acked():
-    """使用者要的：Claude 最後一句在等你回話的對話留在待處理，按「沒事了」才進已完成；有新回覆再出現。"""
+def test_anything_touched_in_the_last_24_hours_waits_in_todo_until_acked():
+    """待處理＝24 小時內動過的對話，不靠最後一句像不像在等你來猜；按「沒事了」才提前進已完成。
+    最後一句像在等你的，徽章照舊寫「等你回話」並引那一句；那只是標示，不決定分段。"""
     room = {"last_role": "ai", "last_tail": "改好了，都驗過了。要推上去嗎？", "last_epoch": NOW - 100}
     assert cls(room=room) == ("todo", "等你回話", "next", "要推上去嗎？")
-    assert cls(room=dict(room, last_tail="改好了，都驗過了。")) == ("done", "", "none", "")
-    assert cls(room=dict(room, last_role="user")) == ("done", "", "none", "")             # 最後一句是你說的，球在 Claude 那邊
-    assert cls(room=dict(room, last_epoch=NOW - H.NEXT_WINDOW - 1)) == ("done", "", "none", "")   # 太久以前的不佔收件匣
+    assert cls(room=dict(room, last_tail="改好了，都驗過了。")) == ("todo", "24 小時內", "recent", "")   # 沒在問也留著
+    assert cls(room=dict(room, last_role="user")) == ("todo", "24 小時內", "recent", "")               # 最後一句是你說的也算動過
+    assert cls(room=dict(room, last_epoch=NOW - H.RECENT_WINDOW + 60))[0] == "todo"
+    assert cls(room=dict(room, last_epoch=NOW - H.RECENT_WINDOW - 1)) == ("done", "", "none", "")       # 超過一天：問句也不留
+    ok = {"status": "ended", "ok": 1, "ended": NOW - 60}
+    assert cls(room=room, last_run=ok)[0] == "todo"                                       # 剛正常跑完的也在待處理
+    assert cls(room=dict(room, last_epoch=NOW - H.RECENT_WINDOW - 1), last_run=ok) == ("done", "已完成", "done", "")
     assert cls(room=room, obs={"executing": True})[0] == "running"                        # 正在跑就不算在等
     ask = {"tool": "AskUserQuestion", "waiter_gone": False, "questions": [{"question": "哪個？"}]}
     assert cls(room=room, pending=[ask])[2] == "ask"                                       # 真的卡片優先
@@ -74,11 +80,16 @@ def test_next_step_reads_the_closing_sentence_only():
 
 
 def test_build_passes_acks_through():
-    rooms = [dict(ROOM, last_role="ai", last_tail="要推嗎？"), dict(ROOM, sid="s2", last_role="ai", last_tail="要推嗎？")]
-    out = H.build(rooms, [], lambda sid, within: None, lambda sid: None, NOW, ack_for=lambda sid: NOW if sid == "s2" else None)
+    recent = dict(ROOM, last_epoch=NOW - 100, last_role="ai")
+    rooms = [dict(recent, last_tail="要推嗎？"), dict(recent, sid="s2", last_tail="要推嗎？"),
+             dict(recent, sid="s3", last_tail="都好了。"), dict(recent, sid="s4", last_tail="都好了。")]
+    out = H.build(rooms, [], lambda sid, within: None, lambda sid: None, NOW,
+                  ack_for=lambda sid: NOW if sid in ("s2", "s4") else None)
     by = {c["sid"]: c for c in out["cards"]}
     assert by["s1"]["section"] == "todo" and by["s1"]["badge_kind"] == "next"
-    assert by["s2"]["section"] == "done"
+    assert by["s3"]["section"] == "todo" and by["s3"]["badge_kind"] == "recent"
+    assert by["s2"]["section"] == "done" and by["s4"]["section"] == "done"   # 兩種都能按「沒事了」收掉
+    assert out["counts"] == {"todo": 2, "running": 0, "done": 2}
 
 
 def test_build_matches_pending_and_runs_across_merged_generations_and_counts():
@@ -94,3 +105,14 @@ def test_build_matches_pending_and_runs_across_merged_generations_and_counts():
     assert by["s3"]["last_run"] == {"status": "ended", "ok": 1, "ended": NOW - 5, "error": None}
     assert out["counts"] == {"todo": 1, "running": 1, "done": 1}
     assert by["s1"]["preview"] == "最後一句"   # room 欄位原樣帶著，清單頁照舊能用
+
+
+def test_ack_follows_the_room_when_its_representative_generation_changes():
+    """交接過的對話是好幾代合成一間房，代表它的 sid 會換；「沒事了」記在舊代表上也要算，不然按掉的卡又跳回待處理。"""
+    room = dict(ROOM, sid="new", gen_sids=["new", "old"], last_epoch=NOW - 100, last_role="ai", last_tail="都好了。")
+    acks = {"old": NOW - 50}
+    out = H.build([room], [], lambda sid, within: None, lambda sid: None, NOW, ack_for=acks.get)
+    assert out["cards"][0]["section"] == "done"
+    acks["old"] = NOW - 500   # 按掉之後這間房又動過：照樣回到待處理
+    out = H.build([room], [], lambda sid, within: None, lambda sid: None, NOW, ack_for=acks.get)
+    assert out["cards"][0]["section"] == "todo"

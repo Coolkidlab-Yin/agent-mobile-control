@@ -497,7 +497,7 @@ class AckBody(BaseModel):
 
 @app.post("/api/home/ack")
 def home_ack(body: AckBody):
-    """工作台「沒事了」：這間房最後那句「等你回話」已知悉，移到已完成；之後有比 upto 新的回覆會自動再出現。"""
+    """工作台「沒事了」：這間房到 upto 為止的動靜已知悉，移到已完成；之後又動過（last_epoch 比 upto 新）會自動再出現。"""
     store.ack_put(body.sid, body.upto)
     return {"ok": True}
 
