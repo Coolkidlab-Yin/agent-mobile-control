@@ -62,6 +62,13 @@ def _remember_gens(reg):
         os.replace(tmp, GENS_FILE)
 
 
+def _keep_newer(out, cli, entry):
+    """同一個對話在兩個帳號資料夾各有一份登錄檔時（換過帳號），留最近有動靜的那份：舊帳號那份是凍結的，
+    標題、local id、權限模式都不會再更新。"""
+    if cli not in out or entry["last"] >= out[cli]["last"]:
+        out[cli] = entry
+
+
 def desktop_registry():
     """cli session id -> {local_id, title, archived, cwd, last(epoch 秒), parent(父對話 local_id), kind(fork/side/"")}；
     沒有桌面 app 就是空 dict。
@@ -82,7 +89,7 @@ def desktop_registry():
             hit = _desktop_reg_files.get(key)
             if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
                 if hit[2]:
-                    out[hit[2]] = hit[3]
+                    _keep_newer(out, hit[2], hit[3])
                 continue
             try:
                 d = json.loads(f.read_text("utf-8"))
@@ -107,9 +114,14 @@ def desktop_registry():
                 "parent": fork or spawned.get("sessionId") or "",
                 "kind": "fork" if fork else "side" if spawned.get("sessionId") else "",
                 "created": (d["createdAt"] / 1000.0) if isinstance(d.get("createdAt"), (int, float)) else 0,
+                "pm": d.get("permissionMode") if isinstance(d.get("permissionMode"), str) else "",   # 直送要照它宣告類別
+                # plan 算哪一類要看「進 plan 之前是不是略過權限」：App 進 plan 時會記 modeBeforePlan；沒有這欄就拿
+                # 「在 App 裡選過略過權限」頂著（兩個都是從 App 的行為推的，猜錯由直送那邊的 held 回條修正）
+                "bypass_ok": (d["modeBeforePlan"] == "bypassPermissions") if "modeBeforePlan" in d
+                else bool(d.get("bypassChosenInApp")),
             }
             _desktop_reg_files[key] = (st.st_mtime_ns, st.st_size, cli, entry)
-            out[cli] = entry
+            _keep_newer(out, cli, entry)
     for k in [k for k in _desktop_reg_files if k not in seen]:
         del _desktop_reg_files[k]
     _desktop_reg_cache.update(at=now, data=out)

@@ -104,11 +104,15 @@ def test_registry_reads_fork_and_side_session_parents(tmp_path, monkeypatch):
     d = tmp_path / "acct" / "org"
     d.mkdir(parents=True)
     files = {
-        "local_p": {"cliSessionId": "cli-p", "title": "父對話"},
+        "local_p": {"cliSessionId": "cli-p", "title": "父對話", "permissionMode": "acceptEdits", "bypassChosenInApp": True},
         "local_f": {"cliSessionId": "cli-f", "title": "父對話 (fork)", "forkedFromSessionId": "local_p",
                     "createdAt": 1794000000000},
         "local_u": {"cliSessionId": "cli-u", "spawnedFrom": {"sessionId": "local_p", "userFork": True}},
-        "local_s": {"cliSessionId": "cli-s", "spawnedFrom": {"sessionId": "local_p", "sideSession": True}},
+        "local_s": {"cliSessionId": "cli-s", "spawnedFrom": {"sessionId": "local_p", "sideSession": True},
+                    "permissionMode": 123},
+        "local_q": {"cliSessionId": "cli-q", "permissionMode": "plan", "modeBeforePlan": "bypassPermissions"},
+        "local_r": {"cliSessionId": "cli-r", "permissionMode": "plan", "modeBeforePlan": "acceptEdits",
+                    "bypassChosenInApp": True},
     }
     for name, body in files.items():
         (d / (name + ".json")).write_text(json.dumps(dict(body, sessionId=name)), "utf-8")
@@ -122,6 +126,30 @@ def test_registry_reads_fork_and_side_session_parents(tmp_path, monkeypatch):
     assert (reg["cli-s"]["parent"], reg["cli-s"]["kind"]) == ("local_p", "side")
     # 分出那一刻（手機分辨同名對話用）：分支紀錄檔會複製父對話的舊訊息，所以開始時間要看登錄檔的 createdAt
     assert (reg["cli-f"]["created"], reg["cli-p"]["created"]) == (1794000000.0, 0)
+    # 那個對話在電腦上的權限模式（手機直送要照它宣告類別，不然會被扣住）；沒寫就是空字串
+    assert (reg["cli-p"]["pm"], reg["cli-f"]["pm"]) == ("acceptEdits", "")
+    assert (reg["cli-p"]["bypass_ok"], reg["cli-f"]["bypass_ok"]) == (True, False)
+    assert reg["cli-s"]["pm"] == ""   # 不是字串就當沒寫
+    # plan 之前是什麼模式：有 modeBeforePlan 就以它為準（就算這個對話以前選過略過權限）
+    assert (reg["cli-q"]["bypass_ok"], reg["cli-r"]["bypass_ok"]) == (True, False)
+
+
+def test_registry_keeps_the_live_copy_when_two_accounts_have_the_same_session(tmp_path, monkeypatch):
+    """換過帳號：同一個對話在兩個帳號資料夾各有一份登錄檔，舊帳號那份凍結不動。要拿最近有動靜的那份
+    （讀檔順序是舊的在後，以前後讀的蓋掉先讀的，等於永遠拿到凍結那份）。快取命中時也一樣。"""
+    import json
+    for acct, last, pm in [("a-new", 2000, "acceptEdits"), ("z-old", 1000, "bypassPermissions")]:
+        d = tmp_path / acct / "org"
+        d.mkdir(parents=True)
+        (d / "local_x.json").write_text(json.dumps({"sessionId": "local_x", "cliSessionId": "cli-x", "title": acct,
+                                                     "lastActivityAt": last, "permissionMode": pm}), "utf-8")
+    monkeypatch.setattr(D, "_desktop_reg_dirs", lambda: [tmp_path])
+    monkeypatch.setattr(D, "_desktop_reg_cache", {"at": 0, "data": {}})
+    monkeypatch.setattr(D, "_desktop_reg_files", {})
+    for _ in range(2):   # 第二次走「檔案沒變、用快取」那條
+        reg = D.desktop_registry()
+        assert (reg["cli-x"]["title"], reg["cli-x"]["pm"]) == ("a-new", "acceptEdits")
+        D._desktop_reg_cache["at"] = 0
 
 
 def test_registry_remembers_which_desktop_session_each_transcript_belonged_to(tmp_path, monkeypatch):

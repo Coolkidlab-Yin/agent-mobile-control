@@ -183,7 +183,7 @@ function closeOpenRow() {
   if (openRow && openRow._close) openRow._close();
   openRow = null;
 }
-listEl.addEventListener("scroll", closeOpenRow, { passive: true });
+$("#pane-all").addEventListener("scroll", closeOpenRow, { passive: true });   // 捲的是整個面板（內容從浮動頂鈕後面捲過去）
 
 async function doArchive(r) {
   $("#sheet-actions").classList.add("hidden");

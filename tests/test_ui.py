@@ -4,6 +4,7 @@
 
 跑法：check.cmd ui（預設的 check.cmd 跳過這組，因為要起瀏覽器）。缺 Playwright 或 Chromium 就整組 skip。
 所有磁碟位置都指到暫存目錄；伺服器在同一個行程裡另起 port，不碰 8899。"""
+import json
 import os
 import re
 import socket
@@ -142,8 +143,9 @@ def page(browser, server):
 
 
 def open_room(page):
-    # 首頁是工作台；清單在「活動」面板，先切過去再點
-    page.locator("#bottom-nav [data-tab='all']").click()
+    # 首頁是工作台；清單在「活動」面板，先切過去再點。已經在活動就不點：目前所在那頁的頂端圓鈕不顯示
+    if page.evaluate("listTab") != "all":
+        page.locator("#bottom-nav [data-tab='all']").click()
     expect(page.locator("#pane-all")).to_be_visible()
     page.locator(".room").first.click()
     expect(page.locator("#screen-chat")).not_to_have_class(re.compile(r"hidden-right"))
@@ -153,12 +155,13 @@ def open_room(page):
     return page.locator("#screen-chat")
 
 
-def touch_swipe(page, points, step_ms=25, probe=None):
+def touch_swipe(page, points, step_ms=25, probe=None, guard=True):
     """真的 touch 事件（page.touchscreen 只有 tap）；一路 touchmove 才會觸發跟手與放開判斷。
-    probe：每次 touchmove 後算一次的 JS 表達式，回傳各次的結果，拿來證明手勢真的有被接到（或刻意沒接）。"""
+    probe：每次 touchmove 後算一次的 JS 表達式，回傳各次的結果，拿來證明手勢真的有被接到（或刻意沒接）。
+    guard：起手點要在對話頁、看圖層或面板上（活動頁的左滑不在這些地方，傳 False）。"""
     cdp = page.context.new_cdp_session(page)
     x, y = points[0]
-    assert page.evaluate("([x, y]) => chatScreen.contains(document.elementFromPoint(x, y)) || "
+    assert not guard or page.evaluate("([x, y]) => chatScreen.contains(document.elementFromPoint(x, y)) || "
                          "!lightbox.classList.contains('hidden') || "
                          "!!document.querySelector('.sheet-mask:not(.hidden) .sheet')?.contains(document.elementFromPoint(x, y))",
                          [x, y]), "起手點不在對話頁、看圖層或面板上"
@@ -199,6 +202,85 @@ def test_swipe_right_on_messages_returns_to_list(page):
     seen = touch_swipe(page, [(30, y), (60, y), (120, y), (200, y), (280, y)], probe="chatScreen.style.transform")
     assert any(s.startswith("translateX(") for s in seen), "畫面沒有跟手：%s" % seen   # 超過三分之一寬（390/3）就回清單
     chat_closed(page)
+    expect(page.locator(".room").first).to_be_visible()
+
+
+def touch_hold(page, points, step_ms=16):
+    """按著不放拖到最後一點，回傳 (cdp, 放開函式)；中途可以檢查畫面。"""
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": points[0][0], "y": points[0][1]}]})
+    for x, y in points[1:]:
+        page.wait_for_timeout(step_ms)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y}]})
+
+    def release(back=()):
+        for x, y in back:
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y}]})
+        page.wait_for_timeout(150)   # 停住再放，不算甩
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        cdp.detach()
+    return release
+
+
+def test_second_finger_during_swipe_back_does_not_leave_the_room_stuck(page):
+    """拖曳中第二根手指碰到畫面（握機的手指、手掌邊緣）：不可以把拖曳狀態洗掉，放手後照常收尾。
+    洗掉的話聊天室會停在半開、清單露一條在左邊，按返回後聊天室的殘影還蓋在清單上。"""
+    open_room(page)
+    box = page.locator("#messages").bounding_box()
+    y = box["y"] + box["height"] - 40
+    cdp = page.context.new_cdp_session(page)
+    touch = lambda kind, pts: cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts})  # noqa: E731
+    touch("touchStart", [{"x": 30, "y": y, "id": 0}])
+    for x in (60, 100, 140):
+        page.wait_for_timeout(16)
+        touch("touchMove", [{"x": x, "y": y, "id": 0}])
+    assert page.evaluate("document.body.classList.contains('swiping')")
+    touch("touchStart", [{"x": 140, "y": y, "id": 0}, {"x": 320, "y": 300, "id": 1}])   # 第二根手指
+    page.wait_for_timeout(150)
+    touch("touchEnd", [{"x": 140, "y": y, "id": 0}])
+    touch("touchEnd", [])
+    cdp.detach()
+    page.wait_for_timeout(500)
+    got = page.evaluate("[document.body.classList.contains('swiping'), chatScreen.style.transform, "
+                        "chatScreen.style.transition, Math.round(chatScreen.getBoundingClientRect().left)]")
+    assert got == [False, "", "", 0], got
+    expect(page.locator("#screen-chat")).not_to_have_class(re.compile(r"hidden-right"))   # 沒拖過三分之一：彈回原位
+
+
+def test_swipe_back_mid_drag_shows_the_list_only_where_the_room_has_moved_away(page):
+    """兩個畫面都透明：拖曳中清單要現形（不然左邊只看得到背景），但只露出聊天室讓開的那段（整片現形會兩層疊字）。"""
+    open_room(page)
+    box = page.locator("#messages").bounding_box()
+    y = box["y"] + box["height"] - 40
+    hit = ("([x, y]) => { const e = document.elementFromPoint(x, y); "
+           "return e && e.closest('.screen') && e.closest('.screen').id; }")
+    release = touch_hold(page, [(30, y), (60, y), (100, y), (140, y), (170, y)])
+    assert page.evaluate("document.querySelector('#screen-list').style.getPropertyValue('--swipe-dx')") != ""
+    dx = page.evaluate("parseFloat(chatScreen.style.transform.slice(11))")
+    assert 120 < dx < 160, dx
+    st = page.evaluate("(() => { const c = getComputedStyle(document.querySelector('#screen-list')); "
+                       "return [c.visibility, c.opacity]; })()")
+    assert st == ["visible", "1"], st
+    assert page.evaluate(hit, [dx / 2, 300]) == "screen-list"          # 聊天室讓開的那段點得到清單
+    assert page.evaluate(hit, [dx + 60, 300]) == "screen-chat"         # 聊天室還在的地方是聊天室
+    # 清單是被裁掉、不是被透明的聊天室蓋住：那一點往下穿透也碰不到清單的任何東西
+    under = "([x, y]) => document.elementsFromPoint(x, y).some((e) => e.closest('#screen-list'))"
+    assert page.evaluate(under, [dx / 2, 300]) and not page.evaluate(under, [dx + 60, 300])
+    release(back=[(120, y), (80, y), (50, y), (40, y)])                 # 拖回去才放：彈回
+    # 彈回那一刻清單就藏起來，不淡出：聊天室是透明的，慢慢淡會看到整份清單疊在訊息後面
+    assert page.evaluate("getComputedStyle(document.querySelector('#screen-list')).opacity") == "0"
+    page.wait_for_timeout(500)
+    expect(page.locator("#screen-chat")).not_to_have_class(re.compile(r"hidden-right"))
+    assert page.evaluate("[document.body.classList.contains('swiping'), "
+                         "document.querySelector('#screen-list').style.getPropertyValue('--swipe-dx'), "
+                         "document.querySelector('#screen-list').style.transition]") == [False, "", ""]
+    assert page.evaluate("getComputedStyle(document.querySelector('#screen-list')).visibility") == "hidden"   # 彈回後清單又藏起來
+    release = touch_hold(page, [(30, y), (80, y), (140, y), (200, y), (260, y)])
+    release()                                                           # 拖過三分之一放開：回清單
+    chat_closed(page)
+    assert not page.evaluate("document.body.classList.contains('swiping')")
+    # 平常不裁（Chromium 實測：清單畫面一掛 clip-path，分段膠囊的背景模糊就失效）
+    assert page.evaluate("getComputedStyle(document.querySelector('#screen-list')).clipPath") == "none"
     expect(page.locator(".room").first).to_be_visible()
 
 
@@ -349,6 +431,34 @@ def test_project_dropdown_filters_cards_and_remembers_choice(page):
     expect(page.locator(".proj-pick-btn")).to_have_count(1)   # 切回全部，又變回專案按鈕
 
 
+def test_activity_row_swipe_left_reveals_archive_and_delete_then_scrolling_closes_it(page):
+    """活動頁的列往左拖過門檻：露出「封存／刪除」，而且按鈕中心真的點得到按鈕本身（沒被半透明的列或別的層蓋住）；
+    面板一捲動就收回去。只看不點：不真的封存或刪除。"""
+    page.locator("#bottom-nav [data-tab='all']").click()
+    room = page.locator(".room").first
+    box = room.bounding_box()
+    y = box["y"] + box["height"] / 2
+    x0 = box["x"] + box["width"] - 30
+    touch_swipe(page, [(x0, y), (x0 - 20, y), (x0 - 60, y), (x0 - 100, y), (x0 - 140, y), (x0 - 160, y)], guard=False)
+    expect(room).to_have_attribute("data-open", "1")
+    page.wait_for_timeout(300)   # 收到定位的轉場
+    acts = page.locator(".room-actions").first
+    assert acts.evaluate("e => getComputedStyle(e).opacity") == "1"
+    for sel in (".ra-arch", ".ra-del"):
+        btn = acts.locator(sel)
+        expect(btn).to_be_visible()
+        b = btn.bounding_box()
+        top = page.evaluate("([x, y]) => { const e = document.elementFromPoint(x, y); return e && e.className; }",
+                            [b["x"] + b["width"] / 2, b["y"] + b["height"] / 2])
+        assert top == sel[1:], (sel, top)
+    # 面板捲動就收合（測試資料列數少，先把清單撐高才捲得動）
+    page.evaluate("document.querySelector('#room-list').style.paddingBottom = '2000px'; "
+                  "document.querySelector('#pane-all').scrollTop = 60")
+    expect(room).not_to_have_attribute("data-open", "1")
+    page.wait_for_timeout(300)
+    assert acts.evaluate("e => getComputedStyle(e).opacity") == "0"
+
+
 def test_bottom_nav_switches_to_all_conversations_and_back(page):
     page.locator("#bottom-nav [data-tab='all']").click()
     expect(page.locator("#list-title")).to_have_text("全部對話")
@@ -357,6 +467,376 @@ def test_bottom_nav_switches_to_all_conversations_and_back(page):
     page.locator("#bottom-nav [data-tab='home']").click()
     expect(page.locator("#list-title")).to_have_text("工作台")
     expect(page.locator("#pane-home")).to_be_visible()
+
+
+def test_top_orbs_hide_the_current_page_and_keep_labels_for_screen_readers(page):
+    """底部導覽改成頂端圓鈕：目前所在的那顆不顯示；字視覺隱藏但還在（螢幕閱讀器要念得到）。"""
+    nav = page.locator("#bottom-nav")
+    expect(nav.locator("[data-tab='home']")).to_be_hidden()
+    expect(nav.locator("[data-tab='all']")).to_be_visible()
+    expect(nav.locator("[data-tab='settings']")).to_be_visible()
+    expect(nav.locator("[data-tab='all'] span")).to_have_text("活動")
+    assert page.evaluate("getComputedStyle(document.querySelector('#bottom-nav [data-tab=all] span')).display") != "none"
+    for tab in ("all", "settings"):   # 字還在，但真的看不到：寬高不超過 1px，或 clip 生效
+        w, h, clip = page.evaluate("t => { const e = document.querySelector('#bottom-nav [data-tab=' + t + '] span'); "
+                                   "const r = e.getBoundingClientRect(); "
+                                   "return [r.width, r.height, getComputedStyle(e).clip]; }", tab)
+        assert (w <= 1 and h <= 1) or clip.replace(" ", "") in ("rect(0px,0px,0px,0px)", "rect(0px0px0px0px)"), (tab, w, h, clip)
+    # 在工作台：活動在左、設定在右，標題膠囊在中間
+    x = lambda sel: page.locator(sel).bounding_box()["x"]  # noqa: E731
+    assert x("#bottom-nav [data-tab='all']") < x("#screen-list .cap") < x("#bottom-nav [data-tab='settings']")
+    nav.locator("[data-tab='all']").click()
+    expect(nav.locator("[data-tab='all']")).to_be_hidden()
+    expect(nav.locator("[data-tab='home']")).to_be_visible()
+    assert x("#bottom-nav [data-tab='home']") < x("#screen-list .cap") < x("#bottom-nav [data-tab='settings']")
+    # 專案膠囊只有一顆，跟著搬到活動頁的搜尋框旁
+    expect(page.locator("#pane-all #proj-select")).to_be_visible()
+    nav.locator("[data-tab='settings']").click()
+    expect(page.locator("#sheet-settings")).to_be_visible()   # 設定是彈出面板，不是分頁
+    expect(page.locator("#pane-all")).to_be_visible()
+
+
+def test_hero_title_follows_the_selected_section_and_its_count(page):
+    hero, sub = page.locator("#home-hero"), page.locator("#home-hero-sub")
+    expect(hero).to_have_text("待處理 0")
+    first_sub = sub.text_content()
+    assert first_sub
+    page.locator("#home-tabs button[data-v='done']").click()
+    expect(hero).to_have_text("已完成 1")   # 跟分頁上的數字同一份
+    expect(page.locator("#home-tabs button[data-v='done'] i")).to_have_text("1")
+    assert sub.text_content() and sub.text_content() != first_sub
+    page.locator("#home-tabs button[data-v='running']").click()
+    expect(hero).to_have_text("執行中 0")
+    # 數字不能掉到第二行：360 寬、最長的「已完成 138」也是一行
+    page.set_viewport_size({"width": 360, "height": 780})
+    page.evaluate("document.querySelector('#home-hero').innerHTML = '已完成 <em>138</em>'")
+    h, lh = page.evaluate("(() => { const e = document.querySelector('#home-hero'); "
+                          "return [e.getBoundingClientRect().height, parseFloat(getComputedStyle(e).lineHeight)]; })()")
+    assert h < lh * 1.5, (h, lh)
+    assert page.evaluate("(() => { const e = document.querySelector('#home-hero'); return e.scrollWidth <= e.clientWidth; })()")
+
+
+@pytest.mark.parametrize("w", [360, 390])
+def test_bottom_row_puts_new_button_beside_the_section_tabs(page, w):
+    """「+」跟分段膠囊同一列：膠囊在左、圓鈕在右，垂直置中、中間約 10px；不會蓋到卡片的那一列以外。活動頁留在同一個位置。"""
+    page.set_viewport_size({"width": w, "height": 800})
+    tabs, fab = page.locator("#home-tabs").bounding_box(), page.locator("#btn-new").bounding_box()
+    assert abs((tabs["y"] + tabs["height"] / 2) - (fab["y"] + fab["height"] / 2)) <= 1, (tabs, fab)
+    assert 8 <= fab["x"] - (tabs["x"] + tabs["width"]) <= 12, (tabs, fab)
+    assert fab["x"] + fab["width"] <= w - 10
+    for b in page.locator("#home-tabs button").all():   # 360 寬三格也放得下「數字＋名稱」
+        assert b.evaluate("e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight")
+    # 清單底部留白夠：捲到底時最後一張卡在底部那一列之上（測試資料卡片少，先塞幾張高卡讓清單捲得動）
+    page.evaluate("""for (let i = 0; i < 6; i++) { const d = document.createElement('div');
+      d.className = 'hcard filler'; d.style.height = '220px'; document.querySelector('#home-list').appendChild(d); }""")
+    page.evaluate("document.querySelector('#pane-home').scrollTop = 1e6")
+    assert page.evaluate("document.querySelector('#pane-home').scrollTop") > 0
+    last = page.locator("#home-list > .filler").last.bounding_box()
+    assert last["y"] + last["height"] <= tabs["y"] - 8, (last, tabs)
+    page.evaluate("document.querySelectorAll('.filler').forEach((e) => e.remove())")
+    page.locator("#bottom-nav [data-tab='all']").click()
+    fab2 = page.locator("#btn-new").bounding_box()
+    assert (fab2["x"], fab2["y"]) == (fab["x"], fab["y"])
+
+
+def test_full_bleed_top_matches_theme_color_and_content_fades_before_status_bar(page):
+    """滿版：狀態列那一帶跟畫面同一片底（theme-color＝頁面底色），浮動列沒有底色，捲動內容在狀態列前被遮罩淡掉。"""
+    page.evaluate("document.documentElement.style.setProperty('--safe-top', '47px')")
+    for theme in ("dark", "light"):
+        page.evaluate("t => { localStorage.setItem('cc-theme', t); applyTheme(); }", theme)
+        got = page.evaluate("""(() => {
+          const m = document.querySelector('meta[name=theme-color]').content;
+          const p = document.createElement('i'); p.style.color = m; document.body.appendChild(p);
+          const c = getComputedStyle(p).color; p.remove();
+          return [c, getComputedStyle(document.documentElement).backgroundColor,
+                  getComputedStyle(document.body).backgroundColor]; })()""")
+        assert got[0] == got[1] == got[2], (theme, got)   # html 被 body 整片蓋住：真正畫在最底層的是 body 的底色
+    for sel in ("#screen-list .float", "#screen-chat .float"):
+        st = page.evaluate("""s => {
+          const e = document.querySelector(s), c = getComputedStyle(e), b = getComputedStyle(e, '::before');
+          return [c.backgroundColor, c.borderBottomWidth, c.boxShadow, c.backdropFilter,
+                  b.content === 'none' || b.backgroundColor === 'rgba(0, 0, 0, 0)']; }""", sel)
+        assert st == ["rgba(0, 0, 0, 0)", "0px", "none", "none", True], (sel, st)
+    assert page.locator("#screen-list .cap").bounding_box()["y"] >= 47   # 頂端膠囊在安全區下面
+
+    def mask_stops(sel):
+        """遮罩前兩個色標的位置（px）：第一個是透明到哪裡、第二個是哪裡開始全不透明。"""
+        mask = page.evaluate("s => { const c = getComputedStyle(document.querySelector(s)); "
+                             "return c.maskImage || c.webkitMaskImage; }", sel)
+        m = re.match(r"linear-gradient\((?:to bottom, )?(?:transparent|rgba\(0, 0, 0, 0\)) ([\d.]+)px, "
+                     r"(?:#000|black|rgb\(0, 0, 0\)) ([\d.]+)px", mask)
+        assert m, (sel, mask)
+        return float(m.group(1)), float(m.group(2))
+
+    def stack_bottom(scope):
+        return page.evaluate("""s => Math.max(...[...document.querySelectorAll(s)].map((e) => {
+          const r = e.getBoundingClientRect(); return r.height ? r.bottom : 0; }))""", scope)
+    # 工作台與活動：在頂端那列圓鈕與膠囊的下緣之前淡掉（不從它們後面透字），透明區當然也蓋滿安全區
+    row = stack_bottom("#screen-list .float > *, #screen-list .float .orb")
+    for sel in ("#pane-home", "#pane-all"):
+        clear, solid = mask_stops(sel)
+        assert clear >= 47 and clear >= row - 4 and solid - clear <= 24, (sel, clear, solid, row)
+    # 聊天室：透明區跟著浮動那一疊（頂端列、上下文膠囊、背景小標）的下緣走
+    open_room(page)
+    # 收起（info-min）時那一疊只剩標題列加把手，遮罩也要跟著縮回去
+    both = ["#ctx-bar", "#bg-chip"]
+    for extra, folded in (([], False), (["#ctx-bar"], False), (both, False), (both, True)):
+        page.evaluate("([ids, min]) => { for (const id of ['#ctx-bar', '#bg-chip']) "
+                      "document.querySelector(id).classList.toggle('hidden', !ids.includes(id)); setInfoMin(min); }",
+                      [extra, folded])
+        bottom = stack_bottom("#screen-chat .float > *, #ctx-bar, #bg-chip, #info-toggle")
+        clear, solid = mask_stops("#messages")
+        assert bottom <= clear <= bottom + 8 and solid - clear <= 24, (extra, folded, clear, solid, bottom)   # 不從把手後面透字
+    page.evaluate("setInfoMin(false)")
+
+
+def test_context_and_background_pills_fold_into_a_handle_and_stay_folded(page):
+    """上下文膠囊與背景任務小標可以收起來：點把手兩顆都消失、訊息區往上長；把手變成用量條；重新整理後還是收著；再點展開。
+    兩顆都沒有的時候不顯示把手。"""
+    open_room(page)
+    # 進房後晚到的回應（上下文用量、背景任務清單）會把這兩顆重畫成「沒有」：先把重畫的入口關掉，兩顆由這條測試自己擺
+    show = ("() => { window.realCtx = window.realCtx || setCtx; setCtx = renderBg = () => {}; "
+            "realCtx({tokens: 310000, window: 1000000, pct: 31}); const b = document.querySelector('#bg-chip'); "
+            "b.classList.remove('hidden'); b.textContent = '背景任務 3 個，都已結束 ›'; }")
+    page.evaluate(show)
+    toggle = page.locator("#info-toggle")
+    expect(toggle).to_be_visible()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    pad = "parseFloat(getComputedStyle(document.querySelector('#messages')).paddingTop)"
+    open_pad = page.evaluate(pad)
+    box = toggle.bounding_box()
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] + 20)   # 點在把手下方 20px：點擊範圍有 44px 高
+    expect(page.locator("#ctx-bar")).to_be_hidden()
+    expect(page.locator("#bg-chip")).to_be_hidden()
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    assert open_pad - page.evaluate(pad) >= 80                                     # 兩顆膠囊的高度都還給訊息區
+    fill = page.evaluate("(() => { const i = document.querySelector('#info-toggle i'); "
+                         "return i.getBoundingClientRect().width / i.parentElement.getBoundingClientRect().width; })()")
+    assert 0.25 < fill < 0.37, fill                                                # 把手變成 31% 的用量條
+    col = """([sel, pseudo, v]) => { const p = document.createElement('i'); p.style.color = `var(${v})`;
+      document.body.appendChild(p); const want = getComputedStyle(p).color; p.remove();
+      const s = getComputedStyle(document.querySelector(sel), pseudo); return [s.content, s.backgroundColor, want]; }"""
+    chip = "document.querySelector('#bg-chip').classList"
+    assert page.evaluate(col, ["#info-toggle", "::before", "--teal"])[0] == "none"  # 背景任務都結束：沒有小點
+    page.evaluate(f"{chip}.add('on')")                                            # 收起後背景任務還在跑：把手旁邊一顆小點
+    c, bg, want = page.evaluate(col, ["#info-toggle", "::before", "--teal"])
+    assert c != "none" and bg == want, (c, bg, want)
+    page.evaluate(f"{chip}.add('quiet')")                                         # 太久沒動靜：小點變警示色
+    _, bg, want = page.evaluate(col, ["#info-toggle", "::before", "--warn"])
+    assert bg == want, (bg, want)
+    page.evaluate(f"{chip}.remove('on', 'quiet')")
+    for pct, var in ((75, "--warn"), (90, "--bad")):                               # 用量偏高：收起時的用量條也變色
+        page.evaluate(f"realCtx({{tokens: {pct}0000, window: 1000000, pct: {pct}}})")
+        _, bg, want = page.evaluate(col, ["#info-toggle i", None, var])
+        assert bg == want, (pct, bg, want)
+    page.evaluate("realCtx({tokens: 310000, window: 1000000, pct: 31})")
+    page.reload()
+    open_room(page)
+    page.evaluate(show)
+    expect(page.locator("#ctx-bar")).to_be_hidden()                                # 記住了
+    # 停在最底時展開：訊息區上方內距變大，要跟著補捲回最底，最新那則不能被推出畫面
+    page.evaluate("for (let i = 0; i < 30; i++) "
+                  "msgsEl.insertAdjacentHTML('beforeend', '<div class=\"bubble\">填充<br>填充<br>填充</div>')")
+    page.evaluate("msgsEl.scrollTop = msgsEl.scrollHeight")
+    page.wait_for_function("stickBottom && msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 2")
+    page.locator("#info-toggle").click(force=True)
+    assert page.evaluate("msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight") < 2
+    expect(page.locator("#ctx-bar")).to_be_visible()
+    expect(page.locator("#bg-chip")).to_be_visible()
+    page.evaluate("() => { realCtx(null); document.querySelector('#bg-chip').classList.add('hidden'); }")
+    expect(page.locator("#info-toggle")).to_be_hidden()                            # 沒東西可收就沒有把手
+
+
+def _backdrop_rows(page):
+    """只看背景（把畫面與提示藏起來）截一張 CSS 像素的圖，回傳 (取某一列像素的函式, 圖高)。"""
+    import io
+
+    from PIL import Image
+    # transition 要一起關：.screen 的 visibility 有轉場，不關的話截圖當下畫面還在（浮動元件的陰影會壓到邊緣那幾列）
+    page.add_style_tag(content=".screen, .toast { visibility: hidden !important; transition: none !important; }")
+    img = Image.open(io.BytesIO(page.screenshot(scale="css"))).convert("RGB")
+    return (lambda y: {img.getpixel((x, y)) for x in range(0, img.width, 3)}), img.height
+
+
+def _page_colour(page):
+    return tuple(int(n) for n in re.findall(r"\d+", page.evaluate("getComputedStyle(document.body).backgroundColor"))[:3])
+
+
+def test_backdrop_is_flat_page_colour_at_the_top_edge_so_the_status_bar_band_has_no_seam(page):
+    """iPhone 主畫面 App 的狀態列那一帶是系統畫的平色（取頁面底色）：光暈在頁面最上緣要淡成同一個平色，交界才看不出來。"""
+    page.evaluate("document.documentElement.style.setProperty('--safe-top', '47px')")
+    for theme in ("dark", "light"):
+        page.evaluate("t => { localStorage.setItem('cc-theme', t); applyTheme(); }", theme)
+        row, height = _backdrop_rows(page)
+        bg = _page_colour(page)
+        for y in (0, 23, 46):
+            assert row(y) == {bg}, (theme, y, row(y))             # 安全區整段都是平的底色
+        assert len(row(height // 2)) > 8, theme                  # 往下光暈還在：不是整片被蓋掉
+        assert len(row(height - 1)) > 1, theme                   # 版面鋪到螢幕底時，底緣的光暈不動
+
+
+def test_short_home_screen_layout_fades_the_bottom_edge_and_stops_reserving_the_home_bar(page):
+    """iPhone 主畫面 App 的版面比螢幕短一個狀態列高（WebKit 的老問題），最底下一條是系統填的底色：量到就掛 html.short，
+    光暈在版面底緣淡成底色、底部不再替手勢橫條留白。版面有鋪滿、或不是主畫面 App，就不補償。"""
+    fake = ("([app, gap]) => { Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => app }); "
+            "Object.defineProperty(screen, 'height', { configurable: true, get: () => innerHeight + gap }); fitLayout(); "
+            "return [document.documentElement.classList.contains('short'), "
+            "getComputedStyle(document.documentElement).getPropertyValue('--safe-bottom').trim()]; }")
+    page.evaluate("document.documentElement.style.setProperty('--safe-top', '47px')")
+    page.add_style_tag(content=":root { --safe-bottom: 34px; }")   # 手機上手勢橫條那一段的留白
+    assert page.evaluate(fake, [True, 0]) == [False, "34px"]     # 主畫面 App、版面鋪滿
+    assert page.evaluate(fake, [False, 47]) == [False, "34px"]   # 瀏覽器分頁（螢幕比視窗高是正常的）
+    assert page.evaluate(fake, [True, 47]) == [True, "0px"]      # 主畫面 App、版面短一個狀態列高
+    mask = page.evaluate("(() => { const c = getComputedStyle(document.querySelector('#pane-home')); "
+                         "return c.maskImage || c.webkitMaskImage; })()")
+    assert "calc(100% - 56px)" in mask, mask                     # 捲動內容在版面底緣前淡掉，不被硬切一刀
+    row, height = _backdrop_rows(page)
+    bg = _page_colour(page)
+    assert row(height - 1) == {bg} and row(0) == {bg}, (row(height - 1), row(0))
+    assert len(row(height // 2)) > 8
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    line = re.compile(r"^版面 \d+×\d+ · 螢幕 \d+×\d+ · 安全區 上 47 下 \d+ · .*已補償 · 補到底：開$")   # 短版面時預設撐開
+    expect(page.locator("#layout-line")).to_have_text(line)
+    assert page.evaluate(fake, [True, 0]) == [False, "34px"]     # 版面恢復全高：補償自動關掉
+    assert page.evaluate(fake, [True, 300]) == [False, "34px"]   # iPad 分割畫面：視窗比螢幕矮很多是正常的
+    assert page.evaluate(fake, [True, 47]) == [True, "0px"]
+    page.set_viewport_size({"width": 844, "height": 390})        # 轉橫：靠瀏覽器自己發的 resize 重算
+    page.wait_for_function("!document.documentElement.classList.contains('short')", timeout=3000)
+    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--safe-bottom').trim()") == "34px"
+    page.evaluate("document.documentElement.style.setProperty('--safe-top', '0px')")
+    page.set_viewport_size({"width": 390, "height": 844})
+    for gap in (0, 59):                                           # 頂端安全區是 0（狀態列不透明、Android PWA）：不補償
+        assert page.evaluate(fake, [True, gap]) == [False, "34px"], gap
+
+
+def test_docview_top_edge_is_flat_and_body_fades_early_on_short_layout(page, server):
+    """檔案檢視層自己畫背景：頂端安全區一樣是平的底色；短版面時內容一樣在底緣前提早淡掉。"""
+    page.evaluate("document.documentElement.style.setProperty('--safe-top', '47px')")
+    open_room(page)
+    page.locator("#messages a.file-link", has_text="note.txt").click()
+    expect(page.locator(".docview")).to_be_visible()
+    page.add_style_tag(content=".dv-bar, .dv-body { visibility: hidden !important; }")
+    row, height = _backdrop_rows(page)
+    bg = _page_colour(page)
+    for y in (0, 23, 46):
+        assert row(y) == {bg}, (y, row(y))
+    assert len(row(height // 2)) > 8                                 # 往下光暈還在
+    page.evaluate("() => { Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => true }); "
+                  "Object.defineProperty(screen, 'height', { configurable: true, get: () => innerHeight + 47 }); fitLayout(); }")
+    mask = page.evaluate("(() => { const c = getComputedStyle(document.querySelector('.dv-body')); "
+                         "return c.maskImage || c.webkitMaskImage; })()")
+    assert "calc(100% - 56px)" in mask, mask
+    row, height = _backdrop_rows(page)
+    assert row(height - 1) == {bg}, row(height - 1)                 # 短版面：檢視層的光暈也在版面底緣淡成底色
+
+
+PHONE_INIT = """(() => {
+  Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => true });
+  Object.defineProperty(screen, 'height', { configurable: true, get: () => innerHeight + 47 });
+  const set = () => document.documentElement.style.setProperty('--safe-top', '47px');
+  if (document.documentElement) set();
+  else new MutationObserver((_, o) => { if (document.documentElement) { set(); o.disconnect(); } })
+         .observe(document, { childList: true });
+})()"""
+
+
+def test_fill_to_bottom_is_applied_on_load_and_old_trial_off_is_ignored(page):
+    """主畫面 App 短版面：一載入就撐（iOS 要看到 <html> 變高才會放大版面），不靠手動量；
+    試驗期（預設關）存下的 cc-grow="0" 不算主動關掉；新的關掉（cc-fill="0"）載入當下就不撐。"""
+    page.add_init_script(PHONE_INIT)
+    # DOMContentLoaded：app.js（body 最後的同步 script）跑完、load／pageshow 之前，那時就要撐開了
+    page.add_init_script("document.addEventListener('DOMContentLoaded', () => "
+                         "{ window.grewEarly = document.documentElement.classList.contains('grow'); })")
+    page.evaluate("localStorage.setItem('cc-grow', '0')")
+    page.reload()
+    assert page.evaluate("window.grewEarly") is True
+    st = page.evaluate("[document.documentElement.classList.contains('grow'), "
+                       "document.documentElement.classList.contains('short'), "
+                       "document.documentElement.offsetHeight, screen.height, localStorage.getItem('cc-grow')]")
+    assert st[0] and st[1] and st[2] == st[3] and st[4] is None, st
+    page.evaluate("localStorage.setItem('cc-fill', '0')")
+    page.reload()
+    assert page.evaluate("[document.documentElement.classList.contains('grow'), "
+                         "document.documentElement.classList.contains('short')]") == [False, True]
+
+
+def test_theme_is_set_before_first_paint_and_fill_to_bottom_is_on_by_default(page):
+    """深淺色在 app.js 載入前就定好（系統色帶在啟動當下取頁面底色）；「補到螢幕最底」在 iPhone 主畫面 App 預設開：
+    <html> 撐到剛好螢幕高（真機實測這樣 iOS 會把版面放大到整個螢幕），分割畫面、橫向、瀏覽器分頁不撐；
+    設定面板可以關，關掉記得住。"""
+    page.route("**/static/app.js*", lambda r: r.abort())
+    same = ("(() => { const m = document.querySelector('meta[name=theme-color]').content; "
+            "const d = document.createElement('div'); d.style.color = m; document.body.append(d); "
+            "const r = [getComputedStyle(d).color, getComputedStyle(document.body).backgroundColor]; d.remove(); "
+            "return [document.documentElement.dataset.theme, r[0] === r[1], typeof applyTheme]; })()")
+    cases = (("light", "light", "dark"), ("dark", "dark", "light"), (None, "dark", "dark"), (None, "light", "light"))
+    for stored, want, scheme in cases:   # 存的主題蓋過系統設定；沒存（auto）跟著系統
+        page.emulate_media(color_scheme=scheme)
+        page.evaluate("t => t ? localStorage.setItem('cc-theme', t) : localStorage.removeItem('cc-theme')", stored)
+        page.reload()
+        assert page.evaluate(same) == [want, True, "undefined"], (stored, scheme)   # app.js 沒載入，是 <head> 那段先定好的
+    page.unroute("**/static/app.js*")
+    page.reload()
+    grown = "document.documentElement.classList.contains('grow')"
+    phone = ("gap => { document.documentElement.style.setProperty('--safe-top', '47px'); "
+             "Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => true }); "
+             "Object.defineProperty(screen, 'height', { configurable: true, get: () => innerHeight + gap }); }")
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    expect(page.locator("#grow-opt")).to_be_hidden()             # 瀏覽器分頁：用不上，不出現這個選項
+    assert page.evaluate(grown) is False                         # 預設開，但不是主畫面 App 就不撐
+    expect(page.locator("#layout-line")).not_to_contain_text("補到底")         # 量測行印的是實際有沒有撐
+    page.locator("[data-close='sheet-settings']").evaluate("b => b.click()")
+    page.evaluate("() => { document.documentElement.style.setProperty('--safe-top', '47px'); "
+                  "Object.defineProperty(screen, 'height', { configurable: true, get: () => innerHeight + 47 }); fitLayout(); }")
+    assert page.evaluate(grown) is False                         # 數字跟手機一樣，但是瀏覽器分頁：不撐
+    page.evaluate(phone, 300)
+    page.evaluate("fitLayout()")
+    assert page.evaluate(grown) is False                         # iPad 分割畫面：不撐
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    expect(page.locator("#grow-opt")).to_be_hidden()             # 用不上，不出現
+    page.locator("[data-close='sheet-settings']").evaluate("b => b.click()")
+    for gap, want in ((50, False), (49, True)):                  # 上限釘在 top + 2
+        page.evaluate(phone, gap)
+        page.evaluate("fitLayout()")
+        assert page.evaluate(grown) is want, gap
+    page.evaluate(phone, 300)
+    page.evaluate("fitLayout()")                                 # 回到沒補償的狀態，下面驗「沒收到 resize」那一段
+    page.evaluate(phone, 47)
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    expect(page.locator("#grow-opt")).to_be_visible()
+    expect(page.locator("#layout-line")).to_contain_text("量到短版面但未補償")   # 沒收到 resize：先印出不一致
+    expect(page.locator("#layout-line")).not_to_contain_text("已補償")         # 印的是 <html> 實際狀態，不是重量的結果
+    assert page.evaluate("document.documentElement.classList.contains('short')")   # 再校正
+    assert page.evaluate(grown) is True                          # 預設就撐到螢幕高
+    expect(page.locator("#chk-grow")).to_be_checked()
+    assert page.evaluate("document.documentElement.offsetHeight") == page.evaluate("screen.height")   # 剛好螢幕高，不多不少
+    page.evaluate(phone, 0)
+    page.evaluate("fitLayout()")
+    assert page.evaluate(grown) is True                          # 撐開之後（版面＝螢幕高）還是掛著，不會來回跳
+    assert page.evaluate("document.documentElement.offsetHeight") == page.evaluate("innerHeight")   # 版面已滿：等於沒寫
+    page.evaluate("document.documentElement.classList.add('short'); dispatchEvent(new PageTransitionEvent('pageshow'))")
+    assert not page.evaluate("document.documentElement.classList.contains('short')")   # 放大時的 resize 被吞：回前景補量
+    page.set_viewport_size({"width": 844, "height": 390})        # 轉橫：不撐（screen.height 是直向的值）
+    page.wait_for_function("!document.documentElement.classList.contains('grow')", timeout=3000)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("[data-close='sheet-settings']").evaluate("b => b.click()")
+    page.evaluate(phone, 0)
+    page.evaluate("fitLayout()")                                 # 已撐開以後才打開設定
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    expect(page.locator("#grow-opt")).to_be_visible()            # 看得到，才關得掉
+    expect(page.locator("#chk-grow")).to_be_checked()
+    page.locator("#chk-grow").uncheck()
+    assert page.evaluate(grown) is False
+    expect(page.locator("#grow-opt")).to_be_visible()            # 關掉的當下這一列還在，不會從手指底下消失
+    expect(page.locator("#layout-line")).not_to_contain_text("補到底：開")
+    page.reload()
+    page.evaluate(phone, 47)
+    page.evaluate("fitLayout()")
+    assert page.evaluate(grown) is False                         # 關掉記得住
+    page.locator("#btn-settings").evaluate("b => b.click()")
+    page.locator("#chk-grow").check()
+    assert page.evaluate(grown) is True
+    expect(page.locator("#layout-line")).to_contain_text("補到底：開")
 
 
 # ---------- 問題卡 ----------
@@ -1061,3 +1541,238 @@ def test_rooms_touched_in_the_last_day_sit_in_todo_until_dismissed(page, monkeyp
     page.locator("#home-tabs button[data-v='done']").click()
     page.locator(".proj-pick-btn").click()
     expect(page.locator(".hcard .hc-title")).to_have_text(["剛跑完沒在問", "兩天前的"])
+
+
+# ---------- 送出按一次就要送出（注音輸入時，箭頭鈕每次都要按兩次） ----------
+
+def _fake_send(page):
+    sent = []
+
+    def send(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(json={"run_id": "fakeO%d" % len(sent)})
+
+    page.route("**/api/send", send)
+    page.route("**/api/run/fake*/events*", lambda route: route.fulfill(
+        status=200, headers={"Content-Type": "text/event-stream"}, body=""))
+    return sent
+
+
+def _wait_sent(page, sent, n=1):
+    for _ in range(40):
+        if len(sent) >= n:
+            break
+        page.wait_for_timeout(50)
+
+
+def test_enter_on_phone_keyboard_is_newline_not_send(page):
+    """手機鍵盤的 Enter 是換行（試過直送，想換行時會誤送）；鍵盤標籤也不能再寫「傳送」。"""
+    sent = _fake_send(page)
+    open_room(page)
+    assert page.locator("#input").get_attribute("enterkeyhint") != "send"
+    page.locator("#input").focus()
+    page.keyboard.type("line1")
+    page.keyboard.press("Enter")
+    page.keyboard.type("line2")
+    page.wait_for_timeout(300)
+    assert sent == []
+    assert page.locator("#input").input_value().splitlines() == ["line1", "line2"]
+
+
+def test_tapping_send_keeps_keyboard_up_and_sends_in_one_tap(page):
+    """點箭頭鈕：輸入框不能失焦。失焦＝iPhone 鍵盤收起、輸入列往下掉，注音選字中還會被拿去確認選字，第一下就這樣被吃掉。"""
+    sent = _fake_send(page)
+    open_room(page)
+    page.locator("#input").focus()
+    page.keyboard.type("one tap")
+    box = page.locator("#btn-send").bounding_box()
+    page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    _wait_sent(page, sent)
+    assert [s["text"] for s in sent] == ["one tap"]
+    assert page.evaluate("document.activeElement === inputEl")
+
+
+def test_tapping_send_while_composing_sends_the_whole_word_once(page):
+    """注音字還有底線（選字中）就點箭頭：一下送出整段，送完輸入框是空的，不會把選字又填回來。"""
+    sent = _fake_send(page)
+    open_room(page)
+    page.locator("#input").focus()
+    page.keyboard.type("hi ")
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Input.imeSetComposition", {"text": "你好", "selectionStart": 2, "selectionEnd": 2})
+    box = page.locator("#btn-send").bounding_box()
+    page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    _wait_sent(page, sent)
+    page.wait_for_timeout(300)
+    assert [s["text"] for s in sent] == ["hi 你好"]
+    assert page.locator("#input").input_value() == ""
+    cdp.detach()
+
+
+# ---------- 房間面板：電腦上開著的對話，選了就直接換掉電腦那邊的模型／思考力度 ----------
+
+def _peer_room(page, live=True, ready=True, answer=None, status=200, started=111, hold=None, before_open=None):
+    """假裝這個對話在電腦上開著；回傳手機送出的 /api/peer-set 請求清單。
+    hold＝{"settings": [], "set": []}：把對應的回應扣住（route 丟進清單），由測試自己放行。"""
+    posts = []
+    settings = {"live": live, "ready": ready, "started": started}
+
+    def peer_settings(route):
+        if hold is not None and "settings" in hold:
+            hold["settings"].append(lambda: route.fulfill(json=settings))
+        else:
+            route.fulfill(json=settings)
+
+    def peer_set(route):
+        posts.append(route.request.post_data_json)
+        if hold is not None and "set" in hold:
+            hold["set"].append(lambda: route.fulfill(status=status, json=answer))
+        else:
+            route.fulfill(status=status, json=answer)
+
+    page.route("**/api/peer-settings/*", peer_settings)
+    page.route("**/api/peer-set", peer_set)
+    open_room(page)
+    if before_open:
+        before_open()
+    page.locator("#btn-room").click()
+    expect(page.locator("#sheet-room")).to_be_visible()
+    return posts
+
+
+PEER_OK = {"ok": True, "pending": False,
+           "results": [{"what": "model", "ok": True, "text": "Set model to `Opus 5.5` for this session only"}]}
+ON = re.compile(r"\bon\b")
+
+
+def test_room_sheet_switches_the_desktop_conversation_and_lights_the_choice_only_on_success(page):
+    ok = {"ok": True, "pending": False,
+          "results": [{"what": "model", "ok": True, "text": "Set model to `Opus 5.5` for this session only"}]}
+    posts = _peer_room(page, answer=ok)
+    note = page.locator("#room-note")
+    expect(note).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-model [data-v='opus55']").click()
+    expect(note).to_contain_text("換好了")
+    expect(note).to_contain_text("Opus 5.5")
+    assert posts == [{"sid": SID, "model": "opus55"}]
+    expect(page.locator("#seg-room-model [data-v='opus55']")).to_have_class(re.compile(r"\bon\b"))
+    assert page.evaluate("localStorage.getItem('cc-room-model:' + current.sid)") == "opus55"
+    # 「預設」對電腦上的對話沒有意義：不送請求、原本的選擇不動
+    page.locator("#seg-room-effort [data-v='default']").click()
+    expect(note).to_contain_text("沒有「預設」")
+    assert len(posts) == 1
+
+
+def test_room_sheet_failed_switch_says_why_and_leaves_the_choice_alone(page):
+    bad = {"ok": False, "pending": False, "results": [{"what": "model", "ok": False, "text": "Model 'x' not found"}]}
+    posts = _peer_room(page, answer=bad)
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-model [data-v='haiku']").click()
+    expect(page.locator("#room-note")).to_contain_text("沒換成：Model 'x' not found")
+    expect(page.locator("#room-note")).to_have_class(re.compile(r"\berr\b"))
+    assert len(posts) == 1
+    expect(page.locator("#seg-room-model [data-v='haiku']")).not_to_have_class(re.compile(r"\bon\b"))
+    assert page.evaluate("localStorage.getItem('cc-room-model:' + current.sid)") is None
+
+
+def test_room_sheet_server_refusal_shows_its_reason(page):
+    posts = _peer_room(page, answer={"detail": "電腦那邊沒有回應，沒有換成。"}, status=504)
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-effort [data-v='high']").click()
+    expect(page.locator("#room-note")).to_contain_text("沒換成：電腦那邊沒有回應")
+    assert posts == [{"sid": SID, "effort": "high"}]
+    assert page.evaluate("localStorage.getItem('cc-room-effort:' + current.sid)") is None
+
+
+def test_room_sheet_queued_switch_is_remembered_and_says_it_waits_for_the_turn(page):
+    _peer_room(page, answer={"ok": True, "pending": True, "results": []})
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-effort [data-v='max']").click()
+    expect(page.locator("#room-note")).to_contain_text("正在忙")
+    expect(page.locator("#seg-room-effort [data-v='max']")).to_have_class(re.compile(r"\bon\b"))
+
+
+def test_room_sheet_for_a_conversation_opened_before_the_feature_explains_instead_of_sending(page):
+    posts = _peer_room(page, ready=False)
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-model [data-v='opus55']").click()
+    expect(page.locator("#room-note")).to_contain_text("上線前打開的")
+    assert posts == []
+    assert page.evaluate("localStorage.getItem('cc-room-model:' + current.sid)") is None
+
+
+def test_room_sheet_for_a_phone_only_conversation_still_stores_the_phone_preference(page):
+    posts = _peer_room(page, live=False)
+    page.locator("#seg-room-model [data-v='haiku']").click()
+    expect(page.locator("#seg-room-model [data-v='haiku']")).to_have_class(re.compile(r"\bon\b"))
+    assert page.evaluate("localStorage.getItem('cc-room-model:' + current.sid)") == "haiku"
+    expect(page.locator("#room-note")).to_contain_text("全域選擇")
+    assert posts == []
+
+
+def test_room_sheet_tap_before_the_server_says_its_a_desktop_room_still_switches_the_desktop(page):
+    """連線慢：還沒查完這個對話是不是在電腦上開著就點了——不能當成手機自己的偏好記下來、亮起來，然後什麼都沒換。"""
+    hold = {"settings": []}
+    posts = _peer_room(page, answer=PEER_OK, hold=hold)
+    page.locator("#seg-room-model [data-v='opus55']").click()
+    page.wait_for_timeout(200)
+    assert posts == []
+    assert page.evaluate("localStorage.getItem('cc-room-model:' + current.sid)") is None
+    expect(page.locator("#seg-room-model [data-v='opus55']")).not_to_have_class(ON)
+    hold["settings"][0]()
+    expect(page.locator("#room-note")).to_contain_text("換好了")
+    assert posts == [{"sid": SID, "model": "opus55"}]
+    expect(page.locator("#seg-room-model [data-v='opus55']")).to_have_class(ON)
+
+
+def test_room_sheet_does_not_light_the_phones_own_old_preference_for_a_desktop_room(page):
+    """手機以前替這個聊天室選過 Haiku（那時電腦沒開）；現在電腦開著，手機看不到電腦用哪個——不能亮 Haiku 裝作知道。
+    從手機換成功過的，要是同一個電腦行程才算；電腦重開過（啟動時間變了）就不亮。"""
+    posts = _peer_room(page, answer=PEER_OK, started=111, before_open=lambda: page.evaluate(
+        "localStorage.setItem('cc-room-model:' + current.sid, 'haiku');"
+        "localStorage.setItem('cc-peer-effort:' + current.sid, JSON.stringify({v: 'high', started: 111}));"
+        "localStorage.setItem('cc-peer-model:' + current.sid, JSON.stringify({v: 'sonnet', started: 99}))"))
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    expect(page.locator("#seg-room-model button.on")).to_have_count(0)
+    expect(page.locator("#seg-room-effort [data-v='high']")).to_have_class(ON)
+    expect(page.locator("#seg-room-effort button.on")).to_have_count(1)
+    assert posts == []
+
+
+def test_room_sheet_switch_that_lands_after_leaving_the_room_is_still_remembered(page):
+    """請求還在路上人就離開這個聊天室：電腦那邊真的換了，回來要看得到（照 sid 記，不靠畫面還在不在）。"""
+    hold = {"set": []}
+    posts = _peer_room(page, answer=PEER_OK, hold=hold)
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-model [data-v='opus55']").click()
+    page.wait_for_function("() => true")
+    for _ in range(40):
+        if hold["set"]:
+            break
+        page.wait_for_timeout(50)
+    page.evaluate("document.querySelector('#sheet-room').classList.add('hidden'); closeRoom()")
+    hold["set"][0]()
+    page.wait_for_function("localStorage.getItem('cc-peer-model:%s') !== null" % SID)
+    assert json.loads(page.evaluate("localStorage.getItem('cc-peer-model:%s')" % SID)) == {"v": "opus55", "started": 111}
+    assert len(posts) == 1
+
+
+def test_room_sheet_ignores_taps_while_a_switch_is_still_on_its_way(page):
+    """電腦那邊最多要等 20 秒；這段期間再點別顆不送第二個請求（兩個請求誰先回來不一定，亮的會跟電腦實際的不一致）。"""
+    hold = {"set": []}
+    posts = _peer_room(page, answer=PEER_OK, hold=hold)
+    expect(page.locator("#room-note")).to_contain_text("在電腦上開著")
+    page.locator("#seg-room-model [data-v='opus55']").click()
+    expect(page.locator("#room-note")).to_contain_text("正在請電腦那邊換")
+    page.locator("#seg-room-model [data-v='haiku']").click()
+    page.locator("#seg-room-effort [data-v='high']").click()
+    page.wait_for_timeout(200)
+    assert posts == [{"sid": SID, "model": "opus55"}]
+    hold["set"][0]()
+    expect(page.locator("#room-note")).to_contain_text("換好了")
+    page.locator("#seg-room-effort [data-v='high']").click()      # 回來之後又能點了
+    for _ in range(40):
+        if len(posts) == 2:
+            break
+        page.wait_for_timeout(50)
+    assert posts[1] == {"sid": SID, "effort": "high"}

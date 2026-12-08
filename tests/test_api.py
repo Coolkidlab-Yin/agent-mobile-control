@@ -31,11 +31,47 @@ def test_observe_endpoint_records_turns_and_rejects_unknown_kinds(client, monkey
     assert client.post("/api/observe", json={"sid": "s1", "kind": "bogus"}).status_code == 400
     assert client.post("/api/observe", json={"sid": " ", "kind": "turn.start"}).status_code == 400
     r = client.post("/api/observe", json={"sid": "s1", "kind": "turn.start", "ts": 5.0, "turnId": "t1"})
-    assert r.status_code == 200 and r.json() == {"ok": True, "matched": False}
+    assert r.status_code == 200 and r.json() == {"ok": True, "matched": False, "resend": False}
     obs = client.get("/api/status").json()["observed"]
     assert obs["s1"]["executing"] is True and obs["s1"]["turn_id"] == "t1" and obs["s1"]["since"] == 5.0
     client.post("/api/observe", json={"sid": "s1", "kind": "turn.complete", "turnId": "t1", "reason": "answer"})
     assert client.get("/api/status").json()["observed"]["s1"]["executing"] is False
+
+
+def test_observe_takes_mode_and_mismatch_only_from_the_local_mod(client, monkeypatch):
+    """權限模式與「類別對不上」會改變下一句怎麼宣告、會讓 mod 把一句訊息擋下：只收本機 mod 講的。
+    手機（TestClient 的來源不算本機）講的一律當沒講；本機講的才記、才回 resend。"""
+    import asyncio
+
+    from claude_chat import peer as P
+    monkeypatch.setattr(P, "MODE_SEEN", {})
+    monkeypatch.setattr(P, "MODE_FIX", {})
+    monkeypatch.setattr(P, "live_peer_for", lambda sid: None)
+    loop = asyncio.new_event_loop()
+    fut = loop.create_future()
+    monkeypatch.setitem(P._peer, "status", {"m1": fut})
+    monkeypatch.setitem(P._peer, "inflight", {"s1": ["m1"]})
+    body = {"sid": "s1", "kind": "receive", "mode": "acceptEdits", "mismatch": True}
+    try:
+        r = client.post("/api/observe", json=body).json()
+        assert r["resend"] is False and r["matched"] is True and fut.result() == "delivered" and P.MODE_SEEN == {}
+        fut2 = loop.create_future()
+        monkeypatch.setitem(P._peer, "status", {"m2": fut2})
+        monkeypatch.setitem(P._peer, "inflight", {"s1": ["m2"]})
+        monkeypatch.setattr(A, "LOCAL_CLIENTS", ("testclient",))
+        r = client.post("/api/observe", json=body).json()
+        assert r == {"ok": True, "matched": True, "resend": True} and fut2.result() == "mismatch"
+        assert P.MODE_SEEN["s1"][0] == "acceptEdits"
+        # 沒有在等的直送：不叫 mod 擋
+        assert client.post("/api/observe", json=body).json()["resend"] is False
+        # mismatch 只對「訊息抵達」有意義；模式要像個模式名
+        r = client.post("/api/observe", json={"sid": "s1", "kind": "mode", "mode": "plan", "mismatch": True}).json()
+        assert r["resend"] is False and P.MODE_SEEN["s1"][0] == "plan"
+        client.post("/api/observe", json={"sid": "s1", "kind": "mode", "mode": "x" * 60})
+        client.post("/api/observe", json={"sid": "s1", "kind": "mode", "mode": "by pass"})
+        assert P.MODE_SEEN["s1"][0] == "plan"
+    finally:
+        loop.close()
 
 
 def test_health(client):
@@ -280,6 +316,25 @@ def test_stop_run_kills_the_process_tree_off_the_event_loop_and_waits_for_exit(c
     assert client.post("/api/run/nope/stop").json()["ok"] is False
 
 
+def test_stop_on_a_desktop_send_that_is_still_held_stops_tracking_without_interjecting(client, monkeypatch):
+    """直送桌面的那句還扣在電腦那邊（沒開始做）：按停止不能往桌面塞一句插話，只是不再追蹤。
+    已經在做的才是打斷。"""
+    calls = []
+
+    async def fake_interrupt(run, text):
+        calls.append(text)
+    monkeypatch.setattr(A, "peer_interrupt", fake_interrupt)
+    from claude_chat.runs import Run
+    run = Run("r-held", "slug", "s1", "C:/x")
+    run.peer, run.peer_parked = True, True
+    monkeypatch.setitem(A.RUNS, "r-held", run)
+    assert client.post("/api/run/r-held/stop").json() == {"ok": True}
+    assert run.proc == "stop" and calls == []
+    run.peer_parked, run.proc = False, None
+    assert client.post("/api/run/r-held/stop").json() == {"ok": True, "interrupted": True}
+    assert len(calls) == 1 and run.proc is None
+
+
 def test_perm_poll_reconciles_off_the_event_loop(client, monkeypatch):
     from claude_chat import perm as P
     seen = []
@@ -328,3 +383,79 @@ def test_room_delete_moves_only_that_transcript_to_trash(client, monkeypatch, tm
     assert saved == [{"s-keep": "archived"}]
     monkeypatch.setitem(A.BY_SESSION, "s-keep", "r1")
     assert client.post("/api/room/slug/s-keep/delete").status_code == 409 and keep.exists()   # 還在跑的不准刪
+
+
+# ---------- 手機改桌面對話的模型／思考力度 ----------
+
+def test_peer_set_validates_and_maps_phone_keys_to_cli_arguments(client, monkeypatch):
+    calls = []
+
+    async def fake_send(sid, cmds):
+        calls.append((sid, cmds))
+        return {"results": [{"command": c, "args": a, "text": "Set %s to X" % c} for c, a in cmds]}
+    monkeypatch.setattr(A, "ctl_send", fake_send)
+    assert client.post("/api/peer-set", json={"sid": "s1", "model": "no-such"}).status_code == 400
+    assert client.post("/api/peer-set", json={"sid": "s1", "effort": "bogus; rm"}).status_code == 400
+    assert client.post("/api/peer-set", json={"sid": "s1"}).status_code == 400
+    assert calls == []                                    # 沒過驗證的不會送到電腦那邊
+    d = client.post("/api/peer-set", json={"sid": "s1", "model": "opus55", "effort": "high"}).json()
+    assert calls == [("s1", [["model", "claude-opus-5-5"], ["effort", "high"]])]
+    assert d["ok"] is True and d["pending"] is False and [x["what"] for x in d["results"]] == ["model", "effort"]
+
+
+def test_peer_set_reports_failure_text_queued_and_refusals(client, monkeypatch):
+    from claude_chat.peer import CtlError
+    box = {"ret": None, "raise": None}
+
+    async def fake_send(sid, cmds):
+        if box["raise"]:
+            raise box["raise"]
+        return box["ret"]
+    monkeypatch.setattr(A, "ctl_send", fake_send)
+    post = lambda: client.post("/api/peer-set", json={"sid": "s1", "model": "opus55"})   # noqa: E731
+    box["ret"] = {"results": [{"command": "model", "text": "Model 'x' not found"}]}      # 指令跑了但沒換成
+    d = post().json()
+    assert d["ok"] is False and d["results"][0]["text"] == "Model 'x' not found"
+    box["ret"] = {"results": [{"command": "model", "error": "Error: the session was stopped"}]}
+    d = post().json()
+    assert d["ok"] is False and "stopped" in d["results"][0]["text"]
+    box["ret"] = {"results": []}                                                         # mod 少回一筆：不能算成功
+    assert post().json()["ok"] is False
+    box["ret"] = {"results": [{"command": "model", "text": "Set model to X"}, {"command": "zzz", "text": "nope"}]}
+    d = post().json()                                                                    # 多回的不看
+    assert d["ok"] is True and len(d["results"]) == 1
+    box["ret"] = {"results": [{"command": "model", "text": 123}]}                        # 回報是不可信輸入：怪型別不炸
+    r = post()
+    assert r.status_code == 200 and r.json()["ok"] is False and r.json()["results"][0]["text"] == "123"
+    box["ret"] = {"pending": True}
+    assert post().json() == {"ok": True, "pending": True, "results": []}
+    box["raise"] = CtlError(409, "這個對話現在沒有在電腦上開著")
+    r = post()
+    assert r.status_code == 409 and r.json()["detail"] == "這個對話現在沒有在電腦上開著"
+
+
+def test_control_ticket_endpoints_are_for_local_mods_only(client, monkeypatch):
+    body = {"id": "a" * 32, "sid": "s1"}
+    # TestClient 的來源是 "testclient"，不算本機：手機（就算登入了）也不能替 mod 領票或回報
+    assert client.post("/api/control/claim", json=body).status_code == 403
+    assert client.post("/api/control/result", json={**body, "results": []}).status_code == 403
+    monkeypatch.setattr(A, "LOCAL_CLIENTS", ("testclient",))
+    assert client.post("/api/control/claim", json=body).status_code == 404              # 沒有這張票
+    assert client.post("/api/control/result", json={**body, "results": []}).json() == {"ok": False}
+    monkeypatch.setattr(A, "ctl_claim", lambda ticket, sid: [["effort", "low"]] if (ticket, sid) == ("a" * 32, "s1") else None)
+    assert client.post("/api/control/claim", json=body).json() == {"cmds": [["effort", "low"]]}
+    got = []
+    monkeypatch.setattr(A, "ctl_result", lambda *a: got.append(a) or True)
+    client.post("/api/control/result", json={**body, "ack": True})
+    client.post("/api/control/result", json={**body, "results": [{"command": "effort", "text": "x"}]})
+    assert got == [("a" * 32, "s1", [], True), ("a" * 32, "s1", [{"command": "effort", "text": "x"}], False)]
+
+
+def test_peer_settings_says_whether_the_room_can_be_switched_from_the_phone(client, monkeypatch):
+    monkeypatch.setattr(A, "live_peer_for", lambda sid: None)
+    assert client.get("/api/peer-settings/s1").json() == {"live": False, "ready": False, "started": 0}
+    monkeypatch.setattr(A, "live_peer_for", lambda sid: {"pid": 1, "started": 5})
+    monkeypatch.setattr(A, "ctl_ready", lambda peer: False)
+    assert client.get("/api/peer-settings/s1").json() == {"live": True, "ready": False, "started": 5}
+    monkeypatch.setattr(A, "ctl_ready", lambda peer: True)
+    assert client.get("/api/peer-settings/s1").json() == {"live": True, "ready": True, "started": 5}

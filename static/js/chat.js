@@ -6,6 +6,7 @@
 /* 上下文用量條 */
 function setCtx(c) {
   const bar = $("#ctx-bar");
+  chatScreen.style.setProperty("--ctx", (c && c.tokens ? Math.min(100, c.pct) : 0) + "%");   // 收起時把手上的那條用量
   if (!c || !c.tokens) { bar.classList.add("hidden"); return; }
   bar.classList.remove("hidden");
   const fill = $("#ctx-fill");
@@ -13,6 +14,22 @@ function setCtx(c) {
   fill.className = c.pct >= 85 ? "hot" : c.pct >= 70 ? "warn" : "";
   $("#ctx-label").textContent = "上下文 " + fmtTok(c.tokens) + " / " + fmtTok(c.window) + " · " + c.pct + "%";
 }
+
+/* 上下文膠囊與背景任務小標可以收起來，只留一條細把手；記在這台裝置上，每間聊天室共用 */
+function setInfoMin(min) {
+  const t = $("#info-toggle");
+  chatScreen.classList.toggle("info-min", min);
+  t.setAttribute("aria-expanded", String(!min));
+  t.setAttribute("aria-label", (min ? "展開" : "收起") + "上下文與背景任務");
+}
+setInfoMin(localStorage.getItem("cc-info-min") === "1");
+$("#info-toggle").onclick = () => {
+  const atBottom = stickBottom;
+  const min = !chatScreen.classList.contains("info-min");
+  localStorage.setItem("cc-info-min", min ? "1" : "0");
+  setInfoMin(min);
+  if (atBottom) scrollBottom(true);   // 展開讓訊息區上方內距變大（不觸發 scroll），原本停在最底的要跟著補回去
+};
 
 /* ---------- 旁觀桌面正在跑的對話（尾讀 jsonl） ---------- */
 let watchTimer = null;
@@ -649,6 +666,8 @@ function sysNote(text, isErr) {
 }
 
 $("#btn-send").onclick = sendMsg;
+// 按下箭頭時別讓輸入框失焦：失焦＝iPhone 鍵盤收起、輸入列往下掉，注音選字中還會被拿去確認選字，第一下就這樣被吃掉（「每次都要按兩次」的成因）
+for (const ev of ["pointerdown", "mousedown"]) $("#btn-send").addEventListener(ev, (e) => e.preventDefault());
 $("#btn-stop").onclick = async () => {
   if (!activeRun) return;
   const peer = activeRun.peer;
@@ -665,8 +684,10 @@ function autoGrow() {
   inputEl.style.height = Math.min(inputEl.scrollHeight, 132) + "px";
 }
 inputEl.addEventListener("input", autoGrow);
+// 鍵盤的 Enter 一律換行（手機上那顆鍵標成「換行」）；送出只靠箭頭鈕或電腦的 Ctrl／Cmd＋Enter。
+// 試過手機 Enter 直送，結果想換行時變成直接送出，所以退回。
 inputEl.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendMsg(); }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); sendMsg(); }
 });
 
 /* iOS 鍵盤把輸入列蓋住的修正：鍵盤開著時把聊天畫面底邊推到鍵盤上緣。

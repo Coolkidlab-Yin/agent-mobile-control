@@ -211,7 +211,9 @@ document.addEventListener("keydown", (e) => {
     }
     return false;
   }
+  const listScreen = $("#screen-list");
   chatScreen.addEventListener("touchstart", (e) => {
+    if (mode === "drag") return;   // 拖曳中又有手指碰到（握機的手指、手掌）：不洗掉狀態，放手時照常收尾
     mode = "off";
     if (e.touches.length !== 1 || !current || !lightbox.classList.contains("hidden") || !docview.classList.contains("hidden")) return;
     const t = e.target;
@@ -228,18 +230,25 @@ document.addEventListener("keydown", (e) => {
       if (!(ddx > 0 && Math.abs(ddx) > Math.abs(ddy) * 1.2 && Date.now() - t0 < 500)) { mode = "off"; return; }
       mode = "drag";
       chatScreen.style.transition = "none";
+      document.body.classList.add("swiping");   // CSS 讓底下的清單現形，只露出聊天室讓開的那段
     }
     e.preventDefault();
     const x = e.touches[0].clientX, now = Date.now();
     if (now > pt) { vel = 0.7 * (x - px) / (now - pt) + 0.3 * vel; px = x; pt = now; }
     dx = Math.max(0, ddx);
     chatScreen.style.transform = "translateX(" + dx + "px)";
+    listScreen.style.setProperty("--swipe-dx", dx + "px");   // 寫在唯一用到它的元素上：每一格不必重算整份文件的樣式
   }, { passive: false });
   function end() {
     if (mode !== "drag") { mode = "off"; return; }
     mode = "off";
     const fast = dx > 40 && vel > 0.5 && Date.now() - pt < 100;   // 停在半路再放開不算甩
     const leave = dx > chatScreen.clientWidth / 3 || fast;
+    // 彈回時清單直接藏起來、不走淡出：不然整份清單會在透明的聊天室底下閃四分之一秒
+    if (!leave) listScreen.style.transition = "none";
+    document.body.classList.remove("swiping");
+    listScreen.style.removeProperty("--swipe-dx");
+    if (!leave) { void listScreen.offsetWidth; listScreen.style.transition = ""; }
     // 先把收合的 class 掛上，再拿掉行內樣式：轉場從手指放開的位置接著走，不會先彈回再滑走
     if (leave) chatScreen.classList.add("hidden-right");
     chatScreen.style.transition = "";

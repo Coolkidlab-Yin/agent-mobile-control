@@ -1,4 +1,4 @@
-/* claude-chat 前端 — home：工作台（首頁）：三分頁卡片、底部導覽、連線與同步時間
+/* claude-chat 前端 — home：工作台（首頁）：大標題、三分頁卡片、頂端圓鈕切頁、連線與同步時間
    瀏覽器拿到的 /static/app.js 是伺服器把 static/js/ 依序接起來的（順序見 api.py 的 JS_PARTS）。
    資料跟清單頁共用：loadRooms()（rooms.js）打 /api/home，rooms 就是卡片（room 欄位＋section/badge），這裡只負責畫。 */
 "use strict";
@@ -10,6 +10,7 @@ let listTab = "home";        // home（工作台）／all（全部對話）
 const HOME_STALE_MS = 60000; // 兩個輪詢週期沒拿到新資料＝可能過期
 const homeListEl = $("#home-list");
 const TAB_EMPTY = { todo: "沒有在等你的事，24 小時內也沒有動過的對話",running: "現在沒有在跑的工作", done: "還沒有紀錄" };
+const TAB_HINT = { todo: "等你回答、授權，或 24 小時內動過的對話", running: "正在跑的工作，不用一直盯著", done: "做完的對話，一次看一個專案" };
 
 function ago(epoch) {
   if (!epoch) return "";
@@ -23,8 +24,6 @@ function ago(epoch) {
 
 function renderHome() {
   const pool = projFilter === "全部" ? rooms : rooms.filter((r) => r.project_name === projFilter);
-  const q = $("#home-search").value.trim().toLowerCase();
-  if (q) return renderHomeSearch(pool, q);
   // 分頁上的數字跟底下的卡片用同一份資料算，選了專案數字就跟著縮
   const counts = { todo: 0, running: 0, done: 0 };
   for (const r of pool) if (r.section in counts) counts[r.section]++;
@@ -36,6 +35,11 @@ function renderHome() {
     i.textContent = counts[b.dataset.v] || 0;
     i.classList.toggle("hot", b.dataset.v === "todo" && cardsWaiting);
   });
+  // 大標題：目前分段的名字＋數量，下面一行白話說明這一段是什麼
+  $("#home-hero").innerHTML = esc(SECTION_NAME[homeTab] || "") + " <em>" + (counts[homeTab] || 0) + "</em>";
+  $("#home-hero-sub").textContent = TAB_HINT[homeTab] || "";
+  const q = $("#home-search").value.trim().toLowerCase();
+  if (q) return renderHomeSearch(pool, q);
   // 已完成一律只看一個專案：全部專案倒在一起幾十張太多，沒有專案時改放各專案的按鈕，一點就切
   if (homeTab === "done" && projFilter === "全部" && counts.done) {
     const per = {};
@@ -288,6 +292,7 @@ function setListTab(tab) {
   $("#pane-all").classList.toggle("hidden", tab !== "all");
   $("#list-title").textContent = tab === "home" ? "工作台" : "全部對話";
   $("#bottom-nav").querySelectorAll("button[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+  $("#pane-" + tab + " .proj-slot").appendChild($("#proj-select"));   // 專案膠囊只有一顆：跟著所在的面板搬（兩頁都在搜尋框右邊）
 }
 $("#bottom-nav").querySelectorAll("button[data-tab]").forEach((b) => {
   if (b.dataset.tab === "settings") return;   // 設定鈕是 #btn-settings，由 sheets.js 綁

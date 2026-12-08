@@ -35,10 +35,52 @@ function applyTheme() {
   const dark = t === "dark" || (t === "auto" && sysDark.matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = dark ? "#0b0e17" : "#efebe2";
+  if (meta) meta.content = dark ? "#0a0b12" : "#eef0f8";   // 等於 style.css 的 --bg：狀態列那一帶跟畫面同一片底
 }
 sysDark.addEventListener("change", () => { if (themePick() === "auto") applyTheme(); });
 applyTheme();
+
+/* ---------- iPhone 主畫面 App 的版面量測 ----------
+   iPhone 主畫面 App（black-translucent）有個 2023 年至今沒修的 WebKit 問題（bug 254868、313800）：網頁從螢幕頂端畫起，
+   版面高度卻少算一個狀態列，螢幕最底下那一條網頁畫不到、系統填頁面底色。電腦上的瀏覽器模擬不出來。
+   量到這個狀況就在 <html> 掛 .short（樣式見 style.css 的 --flat）：背景光暈在版面底緣淡成底色（看不出接縫），
+   底部也不再替手勢橫條留白（橫條落在畫不到的那一條裡）。哪天版面恢復全高，這個補償自動不啟用。
+   .grow（預設開，設定面板可關）：讓 <html> 至少跟螢幕一樣高，iOS 會因此把版面放大到整個螢幕（iPhone
+   實測版面會放大到螢幕高，最底下那條消失）。只撐到螢幕高、不超過；版面已經是螢幕高時等於沒寫。放大是載入後幾百毫秒的事，
+   之前那一下由 .short 墊著。沒放大也無妨（介面全在 position: fixed 的 .screen 裡）。量到的數字顯示在設定面板最底下。 */
+// 新的 key：試驗期（預設關）存下的 cc-grow="0" 只代表「試驗沒開」，不能當成預設開之後的主動關掉
+const growOn = () => localStorage.getItem("cc-fill") !== "0";
+localStorage.removeItem("cc-grow");
+function layoutInfo() {
+  const p = document.createElement("i");
+  p.style.cssText = "position:fixed;visibility:hidden;height:var(--safe-top);width:env(safe-area-inset-bottom,0px)";
+  document.body.appendChild(p);
+  const top = p.offsetHeight, bottom = p.offsetWidth;
+  p.style.cssText = "position:fixed;visibility:hidden;height:100lvh;width:0";
+  const lvh = p.offsetHeight;
+  p.remove();
+  const app = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  return {
+    w: innerWidth, h: innerHeight, sw: screen.width, sh: screen.height, top, bottom, lvh, app,
+    // 差值要剛好是一個狀態列高：iPad 分割畫面、Slide Over 的視窗本來就比螢幕矮很多，不能算成短版面
+    short: app && top > 0 && innerHeight > innerWidth && Math.abs(screen.height - innerHeight - top) <= 2,
+    // 可以撐到螢幕高的情況：短版面，或已經撐開（差值 0）。分割畫面、橫向、瀏覽器分頁、狀態列不透明（top 0）都不撐
+    fill: app && top > 0 && innerHeight > innerWidth && screen.height - innerHeight > -3 && screen.height - innerHeight <= top + 2,
+  };
+}
+function fitLayout() {
+  const root = document.documentElement, L = layoutInfo();
+  root.style.setProperty("--screen-h", L.sh + "px");
+  root.classList.toggle("grow", growOn() && L.fill);
+  root.classList.toggle("short", L.short);
+}
+addEventListener("resize", fitLayout);
+// iOS 在文件載入中、App 截快照時會吞掉 resize（WebKit 的 scheduleResizeEventIfNeeded 先記下新尺寸，再因為還在載入直接 return）。
+// .grow 讓版面放大的那一下可能剛好被吞，.short 就卡在全高版面上（底部壓到手勢橫條）。載入完、回前景時各補量一次
+addEventListener("load", () => setTimeout(fitLayout, 1000));
+addEventListener("pageshow", fitLayout);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(fitLayout, 300); });
+fitLayout();
 
 /* 分段選鈕小工具 */
 function bindSeg(id, getter, setter) {

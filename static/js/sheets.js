@@ -128,13 +128,83 @@ $("#keys-toggle").onclick = () => {
 };
 
 /* ---------- 聊天室內調模型/力度 ---------- */
-$("#btn-room").onclick = () => {
+// 手機自己起的回合：選的是手機這邊的偏好，下一句帶給 CLI。
+// 電腦上開著的對話（peer）：回覆由電腦那邊產生，手機的偏好管不到它——選了就直接請那個對話換（/api/peer-set），
+// 換成功才記下來、按鈕才亮，沒換成就維持原樣並說明原因。
+// 手機讀不到電腦那邊目前用哪個模型，所以 peer 模式亮的只有「這個電腦行程上、從手機換成功過的那一顆」
+//（紀錄帶著行程啟動時間；電腦把對話重開後舊紀錄就不算）。沒換過就一顆都不亮，不拿手機自己的偏好充數。
+const ROOM_NOTE = "「預設」= 用設定頁裡的全域選擇。從下一句開始生效。";
+const ROOM_NOTE_PEER = "這個對話在電腦上開著：在這裡選，會直接換掉電腦那邊這個對話的模型／思考力度，下一句開始生效。" +
+  "手機看不到電腦那邊目前用的是哪個，亮著的是你上次從手機換成的。" +
+  "電腦畫面上顯示的模型名稱不會跟著變；那個對話在電腦上被重新啟動後會回到電腦記的設定。";
+const peerRecKey = (kind, sid) => "cc-peer-" + kind + ":" + sid;
+let roomSetBusy = false;   // 換的請求還在路上（最多等電腦 20 秒）：不收新的點擊，免得兩個請求誰先回來不一定
+$("#btn-room").onclick = async () => {
   if (!current) return;
+  const room = current;
+  // 還在同一個聊天室嗎（離開再回來 current 會是新物件，所以有 sid 就比 sid）
+  const here = () => !!current && (current === room || (!!room.sid && current.sid === room.sid));
+  let peer = null;   // null＝手機自己的回合；{ready, started}＝電腦上開著
+  const note = $("#room-note");
+  const say = (text, bad) => { note.textContent = text; note.classList.toggle("err", !!bad); };
+  say(ROOM_NOTE);
   $("#sheet-room").classList.remove("hidden");
-  bindSeg("#seg-room-model", () => roomOv("model") || "default",
-    (v) => { setRoomOv("model", v); updateRoomBtn(); });
-  bindSeg("#seg-room-effort", () => roomOv("effort") || "default",
-    (v) => { setRoomOv("effort", v); updateRoomBtn(); });
+  const lit = (kind) => {
+    if (!peer) return roomOv(kind) || "default";
+    try {
+      const rec = JSON.parse(localStorage.getItem(peerRecKey(kind, room.sid)) || "null");
+      return rec && rec.started === peer.started ? rec.v : null;
+    } catch (e) { return null; }
+  };
+  const sync = {};
+  // 先問伺服器這個對話是不是在電腦上開著；點選項的處理一律等這個答案，免得還沒查完就當成手機自己的回合
+  const settled = !room.sid ? Promise.resolve() : api("/api/peer-settings/" + encodeURIComponent(room.sid))
+    .then((s) => {
+      if (!here() || !s.live) return;
+      peer = s;
+      say(ROOM_NOTE_PEER);
+      sync.model();
+      sync.effort();
+    })
+    .catch(() => { /* 查不到就當手機自己的回合，照舊 */ });
+  const pick = (kind) => async (v) => {
+    await settled;
+    if (!here()) return;
+    if (!peer) { setRoomOv(kind, v); updateRoomBtn(); sync[kind](); return; }
+    if (v === "default") { say("電腦上開著的對話沒有「預設」可選：直接點要換成哪一個。"); return; }
+    if (!peer.ready) {
+      say("這個對話是在這個功能上線前打開的，還不能從手機換。到電腦上把它關掉重開（或開新對話）就可以。", true);
+      return;
+    }
+    if (roomSetBusy) return;
+    roomSetBusy = true;
+    say("正在請電腦那邊換…");
+    try {
+      const r = await api("/api/peer-set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sid: room.sid, [kind]: v }),
+        timeout: 40000,   // 伺服器最多等電腦那邊 20 秒
+      });
+      if (r.ok) {
+        // 先照 sid 記下來（就算人已經離開這個聊天室，電腦那邊也真的換了），再決定要不要動畫面
+        localStorage.setItem(peerRecKey(kind, room.sid), JSON.stringify({ v, started: peer.started }));
+        localStorage.setItem("cc-room-" + kind + ":" + room.sid, v);   // 電腦關掉後手機自己接手時沿用
+      }
+      if (!here()) return;
+      if (!r.ok) { say("沒換成：" + r.results.map((x) => x.text).join("；"), true); return; }
+      updateRoomBtn();
+      sync[kind]();
+      say(r.pending ? "已送到。那個對話正在忙，等它這一輪跑完就會換。"
+        : "換好了，電腦那邊下一句開始用。（" + r.results.map((x) => x.text).join("；") + "）");
+    } catch (e) {
+      if (here()) say("沒換成：" + e.message, true);
+    } finally {
+      roomSetBusy = false;
+    }
+  };
+  sync.model = bindSeg("#seg-room-model", () => lit("model"), pick("model"));
+  sync.effort = bindSeg("#seg-room-effort", () => lit("effort"), pick("effort"));
 };
 
 async function loadLimits() {
@@ -214,6 +284,28 @@ $("#btn-settings").onclick = async () => {
     localStorage.setItem("cc-show-all", chk.checked ? "1" : "0");
     loadRooms();
   };
+  // 真機上版面沒鋪滿時，截這一行就知道是哪一種狀況；「補到螢幕最底」只在用得上的時候才出現
+  let growShown = false;   // 這次開面板時看得到，就一直留到面板關掉：取消勾選的當下這一列不會從手指底下消失
+  const showLayout = () => {
+    const L = layoutInfo();
+    const on = document.documentElement.classList.contains("short");   // 印 <html> 實際掛的，不是剛剛重量的
+    $("#layout-line").textContent = `版面 ${L.w}×${L.h} · 螢幕 ${L.sw}×${L.sh} · 安全區 上 ${L.top} 下 ${L.bottom} · lvh ${L.lvh} · ` +
+      (L.app ? "主畫面 App" : "瀏覽器分頁") + (on ? " · 版面比螢幕短，已補償" : "") +
+      (L.short !== on ? (L.short ? " · 量到短版面但未補償" : " · 已補償但現在量不到短版面") : "") +
+      (document.documentElement.classList.contains("grow") ? " · 補到底：開" : "");
+    growShown = growShown || L.short || L.fill;
+    $("#grow-opt").classList.toggle("hidden", !growShown);
+    if (L.short !== on) fitLayout();   // 先把不一致印出來當證據，再校正
+  };
+  const grow = $("#chk-grow");
+  grow.checked = growOn();
+  grow.onchange = () => {
+    localStorage.setItem("cc-fill", grow.checked ? "1" : "0");
+    fitLayout();
+    showLayout();
+    setTimeout(showLayout, 1200);   // 版面放大是幾百毫秒後的事，等它定下來再印一次數字
+  };
+  showLayout();
   try {
     const h = await api("/api/health");
     serverInfo = h;

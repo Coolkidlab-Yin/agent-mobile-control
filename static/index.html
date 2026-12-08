@@ -6,32 +6,46 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#000000">
+<meta name="theme-color" content="#0a0b12">
+<script>
+/* 第一次繪製前就定好深淺色（判斷跟 state.js 的 applyTheme 同一套）：iPhone 主畫面 App 的狀態列與底部那條色帶，
+   是系統在啟動當下取頁面底色畫的，晚一步才換主題會留下一條舊顏色 */
+(function () {
+  var t = localStorage.getItem("cc-theme") || "auto";
+  var dark = t === "dark" || (t === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.querySelector('meta[name="theme-color"]').content = dark ? "#0a0b12" : "#eef0f8";
+})();
+</script>
 <title>Claude 聊天室</title>
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/style.css?v=m25">
+<link rel="stylesheet" href="/static/style.css?v=m27">
 </head>
 <body>
 
-<!-- 工作台（首頁）＋ 全部對話：同一個畫面的兩個面板，底部導覽切換 -->
+<!-- 工作台（首頁）＋ 全部對話：同一個畫面的兩個面板。頂端浮動圓鈕切換（目前所在的那顆不顯示），設定是彈出面板 -->
 <div id="screen-list" class="screen">
-  <header class="bar">
-    <div class="bar-mid-left">
-      <div id="list-title" class="bar-title">工作台</div>
-      <div id="home-conn" class="bar-sub">連線中…</div>
+  <header class="float">
+    <nav id="bottom-nav" class="nav-orbs" aria-label="切換頁面">
+      <button data-tab="home" class="orb on"><b data-icon="home"></b><span class="sr">工作台</span></button>
+      <button data-tab="all" class="orb"><b data-icon="clock"></b><span class="sr">活動</span></button>
+      <button data-tab="settings" id="btn-settings" class="orb"><b data-icon="settings"></b><span class="sr">設定</span></button>
+    </nav>
+    <div class="cap">
+      <div id="list-title" class="cap-title">工作台</div>
+      <div id="home-conn" class="cap-sub">連線中…</div>
     </div>
-    <select id="proj-select" class="proj-select" aria-label="選專案"><option value="全部">全部專案</option></select>
   </header>
   <div id="pane-home" class="pane">
-    <div class="search-wrap home-search-wrap">
-      <input id="home-search" type="search" placeholder="搜尋對話（名字、內容）…" autocomplete="off">
+    <div class="hero">
+      <h1 id="home-hero" class="hero-title">待處理</h1>
+      <p id="home-hero-sub" class="hero-sub"></p>
     </div>
-    <div id="home-tabs" class="home-tabs">
-      <button data-v="todo" class="on">待處理<i>0</i></button>
-      <button data-v="running">執行中<i>0</i></button>
-      <button data-v="done">已完成<i>0</i></button>
+    <div class="search-wrap">
+      <input id="home-search" type="search" placeholder="搜尋對話（名字、內容）…" autocomplete="off">
+      <span class="proj-slot"><select id="proj-select" class="proj-select" aria-label="選專案"><option value="全部">全部專案</option></select></span>
     </div>
     <div id="home-list" class="home-list">
       <div class="empty-hint">載入中…</div>
@@ -40,28 +54,30 @@
   <div id="pane-all" class="pane hidden">
     <div class="search-wrap">
       <input id="search" type="search" placeholder="搜尋聊天室…" autocomplete="off">
+      <span class="proj-slot"></span>
     </div>
     <div id="room-list" class="room-list">
       <div class="empty-hint">載入中…</div>
     </div>
   </div>
+  <!-- 工作台的三個分段：放在捲動面板外面（面板有遮罩，玻璃放在裡面模糊不到後面的卡片） -->
+  <div id="home-tabs" class="home-tabs">
+    <button data-v="todo" class="on">待處理<i>0</i></button>
+    <button data-v="running">執行中<i>0</i></button>
+    <button data-v="done">已完成<i>0</i></button>
+  </div>
   <button id="btn-new" class="fab" title="開新對話" aria-label="開新對話" data-icon="plus"></button>
-  <nav id="bottom-nav" class="bottom-nav">
-    <button data-tab="home" class="on"><b data-icon="home"></b><span>工作台</span></button>
-    <button data-tab="all"><b data-icon="clock"></b><span>活動</span></button>
-    <button data-tab="settings" id="btn-settings"><b data-icon="settings"></b><span>設定</span></button>
-  </nav>
 </div>
 
 <!-- 對話 -->
 <div id="screen-chat" class="screen chat hidden-right">
-  <header class="bar">
-    <button id="btn-back" class="icon-btn back">‹</button>
-    <div class="bar-mid">
-      <div id="chat-title" class="bar-title small">—</div>
-      <div id="chat-sub" class="bar-sub">—</div>
+  <header class="float">
+    <button id="btn-back" class="orb" data-icon="back" aria-label="返回"></button>
+    <div class="cap">
+      <div id="chat-title" class="cap-title">—</div>
+      <div id="chat-sub" class="cap-sub">—</div>
     </div>
-    <button id="btn-chat-desktop" class="icon-btn hidden" data-icon="monitor" title="在桌面 App 開啟" aria-label="在桌面 App 開啟"></button>
+    <button id="btn-chat-desktop" class="orb hidden" data-icon="monitor" title="在桌面 App 開啟" aria-label="在桌面 App 開啟"></button>
     <button id="btn-room" class="model-btn">預設</button>
   </header>
   <div id="ctx-bar" class="ctx-bar hidden">
@@ -69,15 +85,17 @@
     <span id="ctx-label"></span>
   </div>
   <button id="bg-chip" class="bg-chip hidden"></button>
+  <!-- 把手：點一下把上面兩顆收起來，只剩這一條（收起時當上下文用量條）；再點展開 -->
+  <button id="info-toggle" class="info-toggle" aria-label="收起上下文與背景任務" aria-expanded="true"><i></i></button>
   <div id="messages" class="messages"></div>
-  <div id="jump-bottom" class="jump-bottom hidden">↓</div>
+  <div id="jump-bottom" class="jump-bottom hidden" data-icon="down" role="button" aria-label="回到最新"></div>
   <div id="attach-strip" class="attach-strip hidden"></div>
   <div class="composer">
-    <button id="btn-attach" class="attach-btn" title="傳圖片或文件">＋</button>
+    <button id="btn-attach" class="attach-btn" title="傳圖片或文件" aria-label="傳圖片或文件" data-icon="plus"></button>
     <input id="file-input" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" multiple class="hidden">
-    <button id="btn-mic" class="attach-btn mic" title="語音輸入" data-icon="mic"></button>
-    <textarea id="input" rows="1" placeholder="輸入訊息…" enterkeyhint="send"></textarea>
-    <button id="btn-send" class="send-btn">↑</button>
+    <button id="btn-mic" class="attach-btn mic" title="語音輸入" aria-label="語音輸入" data-icon="mic"></button>
+    <textarea id="input" rows="1" placeholder="輸入訊息…" enterkeyhint="enter"></textarea>
+    <button id="btn-send" class="send-btn" aria-label="送出" data-icon="up"></button>
     <button id="btn-stop" class="send-btn stop hidden">■</button>
   </div>
 </div>
@@ -152,7 +170,7 @@
     <div class="seg" id="seg-room-effort">
       <button data-v="default">預設</button><button data-v="max">最深</button><button data-v="high">多</button><button data-v="medium">中</button><button data-v="low">快</button>
     </div>
-    <div class="setting-note">「預設」= 用設定頁裡的全域選擇。從下一句開始生效。</div>
+    <div class="setting-note" id="room-note">「預設」= 用設定頁裡的全域選擇。從下一句開始生效。</div>
     <button id="btn-relay" class="action-btn" data-icon="relay"><span>一鍵交接（寫交接檔，再開新對話接手）</span></button>
     <div class="setting-note">對話太長、開始忘東忘西時用。它寫好交接檔後，那則回覆下面會出現「在新對話接手」。</div>
     <button class="sheet-cancel" data-close="sheet-room">關閉</button>
@@ -233,11 +251,17 @@
         <div><b>關閉</b><span>不跟桌面 app 互動（沒裝桌面 app 的電腦用這個）。</span></div></label>
     </div>
 
+    <label class="mode-opt hidden" id="grow-opt">
+      <input type="checkbox" id="chk-grow">
+      <div><b>畫面補到螢幕最底</b><span>預設開著：iPhone 主畫面 App 最底下會少一截畫面，靠這個撐到螢幕最底。如果底部的輸入列或分頁被切掉、鍵盤怪怪的，關掉它、把 App 滑掉重開。</span></div>
+    </label>
+
     <div id="health-line" class="setting-note"></div>
+    <div id="layout-line" class="setting-note"></div>
     <button class="sheet-cancel" data-close="sheet-settings">關閉</button>
   </div>
 </div>
 
-<script src="/static/app.js?v=m30"></script>
+<script src="/static/app.js?v=m32"></script>
 </body>
 </html>

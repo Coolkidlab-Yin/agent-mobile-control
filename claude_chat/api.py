@@ -60,11 +60,16 @@ from .history import _room_busy, api_history, codex_history, load_history, tail_
 from .jsonl import _clean_title, _head_info, _tool_detail
 from .peer import (
     OBS_KINDS,
+    CtlError,
     _peer,
     _peer_register,
     _peer_touch_loop,
     _peer_unregister,
     _PeerProtocol,
+    ctl_claim,
+    ctl_ready,
+    ctl_result,
+    ctl_send,
     live_peer_for,
     observe,
     observed,
@@ -972,18 +977,98 @@ class ObserveBody(BaseModel):
     ts: float | None = None
     turnId: str = ""
     reason: str = ""
+    mode: str = ""           # 那個對話當下的權限模式（mod 從引擎現讀）
+    mismatch: bool = False   # kind=receive：這句宣告的類別跟對話對不上
 
 
 @app.post("/api/observe")
-async def observe_event(body: ObserveBody):   # 只動記憶體；async 也讓 observe() 在事件迴圈上標 future（不是執行緒安全的）
-    """觀測 mod（mods/observer）的回報：回合開始/結束、手機直送的訊息抵達。純觀測，不改任何 run 的狀態；
-    只在記憶體，重啟歸零。手機自己也打得到這個端點，但它最多只能把自己送的訊息標成已送達，沒有權限可拿。"""
+async def observe_event(body: ObserveBody, request: Request):
+    """觀測 mod（mods/observer）的回報：回合開始/結束、手機直送的訊息抵達、那個對話的權限模式。
+    只動記憶體，重啟歸零；async 是為了讓 observe() 在事件迴圈上標 future（不是執行緒安全的）。
+    手機自己也打得到這個端點，但它最多只能把自己送的訊息標成已送達，沒有權限可拿。"""
     if body.kind not in OBS_KINDS:
         raise HTTPException(400, f"kind 只能是 {', '.join(OBS_KINDS)}")
     if not body.sid.strip():
         raise HTTPException(400, "缺 sid")
-    matched = observe(body.sid, body.kind, ts=body.ts, turn_id=body.turnId, reason=body.reason)
-    return {"ok": True, "matched": matched}
+    # 模式與「對不上」只收本機 mod 講的：它們會改變下一句怎麼宣告、會讓 mod 把一句訊息擋下
+    local = (request.client.host if request.client else "") in LOCAL_CLIENTS
+    mode = body.mode[:40] if local and re.fullmatch(r"[A-Za-z]{1,40}", body.mode or "") else ""
+    mismatch = bool(local and body.mismatch and body.kind == "receive")
+    matched = observe(body.sid, body.kind, ts=body.ts, turn_id=body.turnId, reason=body.reason,
+                      mode=mode, mismatch=mismatch)
+    # resend=True＝有一則還在等回條的直送會由伺服器改類別重送，mod 才可以把手上這句擋下
+    return {"ok": True, "matched": matched, "resend": matched and mismatch}
+
+
+class PeerSetBody(BaseModel):
+    sid: str
+    model: str = ""
+    effort: str = ""
+
+
+class CtlBody(BaseModel):
+    id: str
+    sid: str
+    results: list[dict] = []
+    ack: bool = False
+
+
+@app.get("/api/peer-settings/{sid}")
+def peer_settings(sid: str):
+    """房間面板用：這個對話現在能不能從手機換電腦那邊的模型／思考力度。"""
+    peer = live_peer_for(sid)
+    # started＝那個桌面行程的啟動時間：手機用它分辨「這個行程上換過的」與「上一個行程的舊紀錄」
+    return {"live": peer is not None, "ready": bool(peer and ctl_ready(peer)), "started": (peer or {}).get("started") or 0}
+
+
+@app.post("/api/peer-set")
+async def peer_set(body: PeerSetBody):
+    """換掉桌面開著的對話的模型／思考力度（由那個對話裡的 mod 代本人跑 /model、/effort）。權限模式刻意不做。"""
+    cmds = []
+    if body.model:
+        if body.model not in MODELS:
+            raise HTTPException(400, "沒有這個模型")
+        cmds.append(["model", MODELS[body.model]])
+    if body.effort:
+        if body.effort not in EFFORTS:
+            raise HTTPException(400, "沒有這個思考力度")
+        cmds.append(["effort", body.effort])
+    if not cmds:
+        raise HTTPException(400, "沒有要換的東西")
+    try:
+        r = await ctl_send(body.sid, cmds)
+    except CtlError as e:
+        raise HTTPException(e.status, e.detail) from e
+    if r.get("pending"):
+        return {"ok": True, "pending": True, "results": []}
+    # 指令成功時印的是「Set model to …」「Set effort level to …」；其餘（Model 'x' not found、Unknown option…）都算沒換成
+    out = []
+    for x in r["results"][:len(cmds)]:
+        err = str(x.get("error") or "")[:300]
+        text = str(x.get("text") or "")[:300]
+        out.append({"what": str(x.get("command") or "")[:20], "ok": not err and text.startswith("Set "), "text": err or text})
+    return {"ok": len(out) == len(cmds) and all(x["ok"] for x in out), "pending": False, "results": out}
+
+
+def _local_only(request):
+    if (request.client.host if request.client else "") not in LOCAL_CLIENTS:
+        raise HTTPException(403, "只有本機的 mod 能呼叫")
+
+
+@app.post("/api/control/claim")
+async def control_claim(body: CtlBody, request: Request):
+    """mod 收到帶票號的直送後來領票：票對、對話對、沒領過才回要跑的指令。"""
+    _local_only(request)
+    cmds = ctl_claim(body.id, body.sid)
+    if cmds is None:
+        raise HTTPException(404, "沒有這張票")
+    return {"cmds": cmds}
+
+
+@app.post("/api/control/result")
+async def control_result(body: CtlBody, request: Request):
+    _local_only(request)
+    return {"ok": ctl_result(body.id, body.sid, body.results, body.ack)}
 
 
 def _attachable_run(sid):
@@ -1150,6 +1235,10 @@ async def stop_run(run_id: str):
     run = RUNS.get(run_id)
     if not run or run.done:
         return {"ok": False, "error": "這個工作已經結束了"}
+    if getattr(run, "peer", False) and getattr(run, "peer_parked", False):
+        # 這句還扣在電腦那邊、根本沒開始做：沒有東西可以打斷，停止＝不再追蹤（不往桌面塞一句插話）
+        run.proc = "stop"
+        return {"ok": True}
     if getattr(run, "peer", False):
         # 直送桌面的工作：停止＝打斷桌面正在做的動作（等同桌面按 Esc），手機繼續看它怎麼收尾
         try:
