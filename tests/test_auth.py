@@ -56,11 +56,24 @@ def test_login_right_sets_long_lived_httponly_cookie(phone):
     assert phone.get("/").status_code == 200
 
 
-def test_login_wrong_returns_401_page_and_delays(phone):
+def test_login_wrong_returns_401_page_and_delays(phone, monkeypatch):
+    slept = []
+    scale = 0.2
+
+    class FastClock:   # 快轉的時鐘：api 模組的 asyncio.sleep 真的等，只是等 1/5；等完才記帳。其餘照用真的 asyncio
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, seconds, *a, **k):
+            await asyncio.sleep(seconds * scale)
+            slept.append(seconds)
+    monkeypatch.setattr(A, "asyncio", FastClock())
     t0 = time.perf_counter()
     r = phone.post("/login", data={"token": "nope"})
+    took = time.perf_counter() - t0
     assert r.status_code == 401 and "通行碼不對" in r.text and "set-cookie" not in r.headers
-    assert time.perf_counter() - t0 >= 0.9   # 失敗固定延遲，最便宜的防暴力嘗試
+    # 失敗固定延遲，最便宜的防暴力嘗試：回應出來時延遲必須已經等完（丟到背景不等的話帳本還是空的），且換算回真實時間 ≥ 0.9 秒
+    assert sum(slept) >= 0.9 and took >= 0.9 * scale
 
 
 def test_cookie_and_header_auth(phone):

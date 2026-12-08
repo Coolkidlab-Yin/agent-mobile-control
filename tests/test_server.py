@@ -99,8 +99,8 @@ def test_log_rotates_past_5mb_while_stderr_file_is_open(tmp_path):
     lg.propagate = False
     lg.addHandler(h)
     try:
-        line = "x" * 1000
-        for _ in range(6 * 1024):
+        line = "x" * 100_000   # 一行 100KB、寫 62 行≈6MB：跨過真的 5MB 門檻，不用逐行寫六千次
+        for _ in range(62):
             lg.warning(line)
     finally:
         lg.removeHandler(h)

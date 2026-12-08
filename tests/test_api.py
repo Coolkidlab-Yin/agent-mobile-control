@@ -180,10 +180,12 @@ def test_concurrent_home_requests_share_one_computation_but_never_get_stale_data
     import threading
     import time as _t
     calls = []
+    slow = [True]   # 只有同時來的那一段要算得慢；後面循序來的看的是「有沒有重算」，不用再等
 
     def slow_build(show_all):
         calls.append(show_all)
-        _t.sleep(0.3)
+        if slow[0]:
+            _t.sleep(0.3)
         return {"n": len(calls)}
     monkeypatch.setattr(A, "_HOME_LAST", {})
     monkeypatch.setattr(A, "_home_build", slow_build)
@@ -195,6 +197,7 @@ def test_concurrent_home_requests_share_one_computation_but_never_get_stale_data
     for t in ths:
         t.join()
     assert len(outs) == 8 and len(calls) <= 2   # 第一個在算時排隊的七個，最多再算一份大家共用
+    slow[0] = False
     n = len(calls)
     A.home()
     assert len(calls) == n + 1   # 循序來的照樣重算，不拿舊的

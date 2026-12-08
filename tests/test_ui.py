@@ -127,6 +127,11 @@ def browser():
 def page(browser, server):
     ctx = browser.browser.new_context(**browser.device)
     pg = ctx.new_page()
+    # CSS 轉場（滑入 0.42 秒、面板、看圖層）加速 10 倍，等同給動畫用的假時鐘：起點終點與中間狀態都一樣，只是跑得快。
+    # 前端 JS 不看 transitionend／animationend，畫面邏輯不受影響；open_room 照樣等滑入跑完才摸。
+    cdp = ctx.new_cdp_session(pg)
+    cdp.send("Animation.enable")
+    cdp.send("Animation.setPlaybackRate", {"playbackRate": 10})
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     pg.goto(server.url)
@@ -167,6 +172,17 @@ def touch_swipe(page, points, step_ms=25, probe=None):
     cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
     cdp.detach()
     return seen
+
+
+def run_clock_until(page, done, budget_ms, step_ms=250):
+    """頁面先 page.clock.install()（假時鐘）再叫這個：頁面裡的 setTimeout／setInterval 照原本的毫秒數排、照順序觸發，
+    只是不用真的等。每步回到 Python 一次，讓頁面的 fetch 回來、route 處理器跑完（下一個計時器常是 fetch 回來才排的）。
+    budget_ms 是頁面時間的上限，照原本真等的上限給，慢了一樣判失敗。"""
+    for _ in range(budget_ms // step_ms):
+        if done():
+            return
+        page.clock.run_for(step_ms)
+    assert done(), "頁面時間過了 %d ms 還沒等到" % budget_ms
 
 
 def chat_closed(page):
@@ -628,6 +644,7 @@ def test_inbox_lists_every_waiting_card_and_answers_in_place(page, server):
     expect(page.locator("#inbox-body .inbox-from").first).to_contain_text("uiproj")
     expect(page.locator("#screen-chat")).to_have_class(re.compile(r"hidden-right"))   # 沒進任何房間
 
+    page.clock.install()   # 作答後清單是 setTimeout(800) 才重抓：假時鐘快轉
     qcard = page.locator("#inbox-body .perm-card[data-perm-id='%s']" % ask)
     qcard.locator(".ask-opt").nth(1).click()
     expect(qcard).to_have_class(re.compile(r"done"))
@@ -639,6 +656,7 @@ def test_inbox_lists_every_waiting_card_and_answers_in_place(page, server):
     p = wait_answer(bash)
     assert p["answer"] == "deny" and p["by"] == "phone"
     page.locator("#sheet-inbox .sheet-cancel").click()
+    page.clock.run_for(800)
     expect(page.locator(".inbox-bar")).to_have_count(0)   # 答完刷新，條就收掉
 
 
@@ -770,8 +788,10 @@ def test_workbench_search_finds_by_name_and_content_across_tabs(page, monkeypatc
         {"slug": "C--work-ui", "sid": "s-other", "title": "完全無關", "project_name": "uiproj", "engine": "claude",
          "ts": None, "hits": [{"role": "assistant", "snippet": "這段提到翻譯", "ts": None}]}] if "翻譯" in q else []})
     page.reload()
+    page.clock.install()   # 內容搜尋是輸入後 setTimeout(400) 才問伺服器：假時鐘快轉
     box = page.locator("#home-search")
     box.fill("翻譯")
+    page.clock.run_for(400)
     expect(page.locator(".hcard .hc-title")).to_have_text(["翻譯擴充功能", "完全無關", "舊的翻譯工作"])
     expect(page.locator(".hcard", has_text="舊的翻譯工作").locator(".tag.sec")).to_have_text("已完成")
     expect(page.locator(".hcard", has_text="完全無關").locator(".hc-body")).to_contain_text("找到：這段提到翻譯")
@@ -811,14 +831,14 @@ def test_event_stream_reconnect_resumes_without_replaying(page):
     page.route("**/api/run/fakeR/events*", events)
     page.route("**/api/status", lambda route: route.fulfill(
         json={"running": {SID: {"run_id": "fakeR", "n_events": 3, "peer": False}}, "observed": {}}))
+    # 每次斷線後 retryRun 等 1.5 秒（setTimeout）才問 /api/status：假時鐘快轉同樣的頁面時間。
+    # 開房前裝：開房時起的旁觀輪詢、背景任務輪詢也掛在假時鐘上，之後才清得掉（假 clearInterval 清不到裝之前的原生計時器）
+    page.clock.install()
     open_room(page)
     page.locator("#input").fill("跑一下")
     page.locator("#btn-send").click()
+    run_clock_until(page, lambda: len(starts) >= 3, 10000)   # 原本：等泡泡最多 5 秒＋等第三條連線最多 5 秒
     expect(page.locator("#messages .bubble", has_text="重接後那句")).to_have_count(1)
-    for _ in range(100):
-        if len(starts) >= 3:
-            break
-        page.wait_for_timeout(50)
     expect(page.locator("#messages .bubble", has_text="斷線前那句")).to_have_count(1)
     expect(page.locator(".perm-card[data-perm-id='pdup']")).to_have_count(1)
     assert starts[:3] == ["0", "2", "3"]
@@ -846,14 +866,13 @@ def test_event_stream_drop_with_status_unreachable_keeps_retrying(page):
     page.route("**/api/send", lambda route: route.fulfill(json={"run_id": "fakeR"}))
     page.route("**/api/run/fakeR/events*", events)
     page.route("**/api/status", status)
+    page.clock.install()   # 退避 1.5→3→6 秒都是 setTimeout：假時鐘快轉同樣的頁面時間，順序與間隔不變（開房前裝，理由同上）
     open_room(page)
     page.locator("#input").fill("跑一下")
     page.locator("#btn-send").click()
+    run_clock_until(page, lambda: status_calls, 5000)   # 原本 expect 最多等 5 秒
     expect(page.locator("#chat-sub")).to_contain_text("連線中斷，重連中…")
-    for _ in range(200):   # 1.5 + 3 + 6 秒內會問到第三次
-        if len(starts) >= 2:
-            break
-        page.wait_for_timeout(50)
+    run_clock_until(page, lambda: len(starts) >= 2, 10000)   # 1.5 + 3 + 6 秒內會問到第三次；原本最多等 10 秒
     assert starts[:2] == ["0", "1"]
     expect(page.locator("#chat-sub")).to_contain_text("Claude 工作中")
     expect(page.locator("#messages .sys-note.err")).to_have_count(0)
@@ -937,13 +956,15 @@ def test_watch_poll_does_not_stack_while_previous_request_hangs(page):
     """旁觀輪詢每 2.5 秒一次：上一個還沒回來就跳過，不然慢網路下請求一路疊，回來時同一段訊息畫兩次。"""
     held = []
     page.route("**/api/tail/**", lambda route: held.append(route))
+    page.clock.install()   # 開房前裝：startWatch 的 setInterval(2500) 才會掛在假時鐘上
     open_room(page)
     for _ in range(60):
         if held:
             break
         page.wait_for_timeout(50)
     assert held, "旁觀輪詢沒開始"
-    page.wait_for_timeout(5600)   # 期間又到了兩次輪詢時間
+    page.clock.run_for(5600)   # 頁面時間過 5.6 秒：期間又到了兩次輪詢時間（2.5、5.0 秒），tick 照樣被叫兩次
+    page.wait_for_timeout(600)   # 那兩次若真的發出請求，給它跟原本一樣（最後一次輪詢後 0.6 秒）的時間走到 route
     assert len(held) == 1, "上一個請求沒回來就又發了：%d 個" % len(held)
 
 
@@ -968,9 +989,10 @@ def test_long_press_on_home_card_opens_actions_not_the_room(page):
 
 def test_long_press_cancelled_by_scrolling_finger(page):
     card = _home_card(page)
+    page.clock.install()
     card.dispatch_event("pointerdown", {"clientX": 100, "clientY": 300})
     card.dispatch_event("pointermove", {"clientX": 100, "clientY": 340})
-    page.wait_for_timeout(800)
+    page.clock.run_for(800)   # 頁面時間過 0.8 秒（原本真等 0.8 秒）：沒被取消的話 550ms 的計時已觸發、選單已同步打開
     expect(page.locator("#sheet-actions")).to_have_class(re.compile(r"hidden"))
 
 
@@ -991,7 +1013,9 @@ def test_open_in_desktop_from_chat_header_and_from_list(page):
     _fixed_health(page, desktop_app=True, desktop_sync="auto")
     # 清單長按選單：人不在對話裡，結果用浮動提示講
     card = _home_card(page)
+    page.clock.install()
     card.dispatch_event("pointerdown", {"clientX": 100, "clientY": 300})
+    page.clock.run_for(550)   # 長按的 550ms 計時快轉過去（click 照樣會等按鈕出現）
     page.locator("#btn-desktop").click()
     expect(page.locator(".toast")).to_have_text("桌面 App 已切到這個對話")
     # 對話裡右上角的螢幕圖示：結果寫進對話
