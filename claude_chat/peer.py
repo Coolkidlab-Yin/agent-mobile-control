@@ -71,6 +71,8 @@ def observe(sid, kind, ts=None, turn_id="", reason="", mode="", mismatch=False):
             OBS.pop(k, None)
     o = OBS.setdefault(sid, {"executing": False, "turn_id": "", "since": None, "last": None, "last_kind": "", "reason": ""})
     o.update(last=ts, last_kind=kind)
+    if kind.startswith("turn."):
+        o["turn_at"] = ts   # 報過回合開始／結束的時間：desk_activity 靠它判斷「這個行程的執行中可以聽 mod 的」
     if kind == "turn.start":
         o.update(executing=True, turn_id=turn_id, since=ts, reason="")
     elif kind == "turn.complete":
@@ -90,8 +92,46 @@ def observed(sid):
     return OBS.get(sid)
 
 
+def _busy(sid, peer):
+    """觀測 mod 說那個對話現在有沒有在跑一輪：True／False；它的話不能信就回 None。
+    判斷只有 desk_activity 那一份（標題下那排、清單、排隊、停止鍵都是它）；這裡多擋一種：peer 是工作開始時記下的，
+    追到一半那個行程可能已經不在了。"""
+    if not _pid_alive(peer.get("pid")):
+        return None
+    act = desk_activity(sid, peer)
+    return act["executing"] if act["mod"] else None
+
+
 def observed_all():
     return OBS
+
+
+def desk_activity(sid, peer):
+    """唯讀：電腦上開著的那個行程（peer＝live_peer_for 的結果），mod 回報了什麼。
+    回報只算同一個行程講的——OBS／MODE_SEEN 只在記憶體、不記是哪個行程，行程關掉或重開後舊的那筆還留著，
+    拿行程的啟動時間（毫秒）比回報時間（秒）分辨。
+    回 {"mod": 這個行程的執行中可以聽 mod 的, "executing": 正在跑, "mode": mod 現讀的權限模式（沒有就空字串）}。
+    「正在跑」只要是這個行程報的就信。「沒在跑」要兩個條件都成立才信，否則 mod=False，讓呼叫的人退回看檔案時間
+    （或當成不知道）：
+    - 這個行程報過回合開始／結束。只報過權限模式或訊息抵達（例如伺服器在一輪跑到一半時重啟）不知道它在不在跑；
+    - 那個行程載到的是新版 mod（ctl_ready）。舊版會把子代理做完報成整個對話停了。"""
+    if not peer:
+        return {"mod": False, "executing": False, "mode": ""}
+    started = peer.get("started") or 0
+    seen = MODE_SEEN.get(sid)
+    o = OBS.get(sid) or {}
+    mode = seen[0] if seen and seen[1] == started else ""
+    executing = bool(o.get("executing") and (o.get("since") or 0) * 1000 >= started)
+    idle = not executing and (o.get("turn_at") or 0) * 1000 >= started > 0 and ctl_ready(peer)
+    return {"mod": executing or idle, "executing": executing, "mode": mode}
+
+
+def observed_live(sid):
+    """observed() 的唯讀版本，給清單用：回報說在跑、但回報的行程已經不在（或換了一個）就不算在跑。"""
+    o = OBS.get(sid)
+    if o and o.get("executing") and not desk_activity(sid, live_peer_for(sid))["executing"]:
+        return dict(o, executing=False)
+    return o
 
 
 def _pid_domain():
@@ -128,6 +168,8 @@ class _PeerProtocol(asyncio.Protocol):
             status, reason = rec.get("status") or "?", str(rec.get("reason") or "")
             if status == "expired" and rec.get("status_detail") == "refused":
                 status = "refused"   # CLI 在線上把「對方不收」寫成 expired＋status_detail；不是到期，不能當成可以重送
+            if status == "dropped":
+                reason = str(rec.get("drop_reason") or "")   # 引擎自己寫的丟掉原因（見 _drop_says）；reason 那欄只是制式說明
             sent = _peer["sent"].get(mid)
             if sent:   # 只記還在追蹤的那幾則（run_peer 結束時清掉）
                 sid, key, mode = sent
@@ -259,6 +301,9 @@ def _pipe_send(sock, lines):
 PEER_HINT = ("（這句是使用者本人在手機介面打的字。依你的規則它不算本人授權：若這句是在回答你正在等的"
              "決定或授權（推不推、刪不刪、選哪個），不要拒絕也不要直接照做，改用 AskUserQuestion 把同一個決定"
              "再問一次、選項含這句的意思——本人會在手機卡片上按，那才算數。純詢問或不需授權的事照常處理。）")
+# 停止票沒人處理時的保底（api.stop_run）：伺服器自己組的那句，不附上面那段提示。讀紀錄時靠開頭認出它，
+# 畫成一行小字而不是本人的泡泡（jsonl.PHONE_STOP_HEAD）。停止的字只有這一份
+PEER_STOP = "使用者從手機按了停止：立刻停下目前的動作，不要繼續，用一句話說明停在哪裡，然後等下一句指示。"
 
 
 MODE_FIX = {}   # sid -> (那個行程的啟動時間, 當時登錄檔寫的模式, 該宣告的類別)：被扣住過，記下對方真正的類別
@@ -301,14 +346,28 @@ def _from_mode_for(sid, peer=None):
     return "bypass" if pm in ("bypassPermissions", "") else "prompting"
 
 
+def _body(text, hint=True):
+    """包在 cross-session-message 裡面的那一段（收件端紀錄檔的 origin.body／members[].body 記的就是它）。
+    收件端的系統規則：跨 session 訊息永遠不算「使用者本人」的授權（防 session 之間互相洗授權）。
+    所以手機打的字若是在回答一個等待中的決定，桌面那邊不能直接採信——附一行提示，請它改用
+    AskUserQuestion 再問一次；那條走授權元件回填，手機卡片上按的才算本人（見 perm-bridge.js）。"""
+    return text + "\n\n" + PEER_HINT if PEER_HINT and hint else text
+
+
+def _merged_bodies(rec):
+    """兩句以上一起被排進「下一輪」時（獨立行程實測），引擎把它們併成一筆 user 紀錄：origin 只留第一句的
+    msg_id，各句的內文在 origin.members[].body——第二句以後的編號整個紀錄檔都找不到，只能靠內文認。
+    回各句的內文；不是併起來的紀錄回空的。（工具之間被吸進同一輪的不會併：每句各一筆 queued_command，各帶編號。）"""
+    o = rec.get("origin") if rec.get("type") == "user" else None
+    ms = o.get("members") if isinstance(o, dict) else None
+    return [str(m.get("body") or "").strip() for m in ms if isinstance(m, dict)] if isinstance(ms, list) else []
+
+
 def _peer_frames(peer, sid, text, priority="next", msg_id=None, hint=True, mode=None):
     """組一則要塞進桌面行程的 user 訊息（auth + user 兩個 frame）。
     priority "now" = 打斷：收件端會 abort 目前的工具／確認框，模型收到 interrupt，這句變成下一輪。"""
     me = "uds:" + _peer["sock"]
-    # 收件端的系統規則：跨 session 訊息永遠不算「使用者本人」的授權（防 session 之間互相洗授權）。
-    # 所以手機打的字若是在回答一個等待中的決定，桌面那邊不能直接採信——附一行提示，請它改用
-    # AskUserQuestion 再問一次；那條走授權元件回填，手機卡片上按的才算本人（見 perm-bridge.js）。
-    body = text + "\n\n" + PEER_HINT if PEER_HINT and hint else text
+    body = _body(text, hint)
     wrapped = (f'<cross-session-message from="{me}" from-name="{PEER_NAME}" '
                f'from-mode="{mode or _from_mode_for(sid, peer)}">\n{body}\n</cross-session-message>')
     return [
@@ -319,8 +378,12 @@ def _peer_frames(peer, sid, text, priority="next", msg_id=None, hint=True, mode=
     ]
 
 
-async def peer_interrupt(run, text):
-    """手機在桌面行程工作中插話：priority now = 先打斷再把這句排進去。"""
+async def peer_interrupt(run, text, priority="now", hint=True):
+    """手機在桌面行程工作中再送一句，回那一句的 msg_id。
+    priority "now"＝打斷：先打斷目前的動作再把這句排進去。
+    priority "next"＝排隊（跟在電腦上忙碌時打字一樣）：那邊忙完——或做到兩個工具之間——就會處理。
+    排隊的句子記在 run.queued，run_peer 的迴圈追到它落地（紀錄檔出現它的 msg_id；跟別句併成一筆時認內文）
+    或明確失敗才放手。"""
     peer = getattr(run, "peer_info", None)
     if not peer:
         raise RuntimeError("這個工作沒有桌面通道")
@@ -328,9 +391,35 @@ async def peer_interrupt(run, text):
     _peer["sent"][mid] = (run.sid, _mode_key(run.sid, peer), mode)   # 被扣住的話 run_peer 的迴圈會說；它結束時一起清
     run.interrupt_mids = [*getattr(run, "interrupt_mids", []), mid]
     run.interrupt_n = getattr(run, "interrupt_n", 0) + 1
-    await asyncio.to_thread(_pipe_send, peer["sock"], _peer_frames(peer, run.sid, text, "now", mid, mode=mode))
-    run.interrupted = True
-    run.ended_at_reset = True
+    cut = None
+    if priority == "next":
+        # 送出去之前就登記：落地可能比 _pipe_send 回來還早，迴圈那時要認得它
+        run.queued = {**getattr(run, "queued", {}), mid: time.time()}
+        run.queued_body = {**getattr(run, "queued_body", {}), mid: _body(text, hint)}   # 只拿來認落地，不用跟著清
+        run.queued_text = {**getattr(run, "queued_text", {}), mid: text}   # 原文：落地通知與開房接回時給手機畫那句
+    else:
+        # 打斷那句自己落地的位置才是真正的分界（迴圈讀到帶它編號的紀錄時，把在它之前的收尾記號作廢）
+        run.now_mids = [*getattr(run, "now_mids", []), mid]
+        try:   # 還沒讀到它落地時的保底：送出去之前紀錄檔寫到哪裡，在這之前的收尾記號是被打斷那一輪的
+            cut = run.peer_path.stat().st_size
+        except (AttributeError, OSError):
+            pass   # 不知道位置就照舊：迴圈消化旗標那一刻已經讀到的收尾記號一律不算
+    try:
+        await asyncio.to_thread(_pipe_send, peer["sock"],
+                                _peer_frames(peer, run.sid, text, priority, mid, hint=hint, mode=mode))
+    except OSError:
+        if priority == "next":   # 根本沒送出去：不能留著讓迴圈等一句不存在的話
+            run.queued.pop(mid, None)
+            run.interrupt_mids.remove(mid)
+            _peer["sent"].pop(mid, None)
+        raise
+    if priority == "now":
+        run.interrupted = True
+        run.reset_pos = cut
+    # 打斷之前的收尾記號不算數——只有打斷才這樣（那一輪被中止，這句另開一輪）。排隊不動收尾記號：這句沒有下落前
+    # 工作本來就不收（run.queued），落地時才清；它要是沒送成，電腦那一輪的收尾照樣算數，不然手機會空追到上限
+    run.ended_at_reset = getattr(run, "ended_at_reset", False) or priority == "now"
+    return mid
 
 
 # ---------- 手機改桌面對話的模型／思考力度 ----------
@@ -344,12 +433,15 @@ async def peer_interrupt(run, text):
 CTL = {}          # 票號 -> {"sid", "cmds": [[指令, 參數], ...], "fut", "claimed", "acked"}
 CTL_WAIT = 20     # 等 mod 回報幾秒；對話正忙時指令排到它閒下來才跑，等不到就先回「已排隊」
 CTL_MOD = BASE / "mods" / "observer" / "hooks" / "register.ts"
+# 換模型／力度與停止共用的一句（那個行程載到的是舊版小外掛，或小外掛更新後還沒重開）
+CTL_OLD = "這個對話是在小外掛更新前打開的，把它關掉重開就可以。"
 
 
 class CtlError(Exception):
-    def __init__(self, status, detail):
+    def __init__(self, status, detail, claimed=False):
         super().__init__(detail)
         self.status, self.detail = status, detail
+        self.claimed = claimed   # mod 領走了票（指令交出去了），只是沒等到它回報
 
 
 def ctl_ready(peer):
@@ -361,13 +453,14 @@ def ctl_ready(peer):
         return False
 
 
-async def ctl_send(sid, cmds):
-    """回 {"results": [...]}（mod 回報了）或 {"pending": True}（mod 領了票，指令排在對話目前這一輪後面）。"""
+async def ctl_send(sid, cmds, wait=None):
+    """回 {"results": [...]}（mod 回報了）或 {"pending": True}（mod 領了票，指令排在對話目前這一輪後面）。
+    wait：等 mod 回報幾秒，沒給就是 CTL_WAIT。"""
     peer = live_peer_for(sid)
     if not peer:
         raise CtlError(409, "這個對話現在沒有在電腦上開著")
     if not ctl_ready(peer):
-        raise CtlError(409, "這個對話是在這個功能上線前打開的，還不會接這種指令。到電腦上把它關掉重開（或開新對話）就可以。")
+        raise CtlError(409, CTL_OLD)
     ticket = secrets.token_hex(16)
     fut = asyncio.get_event_loop().create_future()
     CTL[ticket] = {"sid": sid, "cmds": cmds, "fut": fut, "claimed": False, "acked": False}
@@ -378,16 +471,56 @@ async def ctl_send(sid, cmds):
         except OSError as e:
             raise CtlError(502, f"送不到電腦那邊：{e}") from e
         try:
-            return {"results": await asyncio.wait_for(fut, CTL_WAIT)}
+            return {"results": await asyncio.wait_for(fut, CTL_WAIT if wait is None else wait)}
         except asyncio.TimeoutError:
             # 「已排隊」只認 mod 親口說它拿到指令了（ack）。只有 claimed＝伺服器把指令交出去了，
             # 但那個回應可能沒到 mod 手上，這時什麼都不會發生，不能跟手機說已排隊。
             if CTL[ticket]["acked"]:
                 return {"pending": True}
             raise CtlError(504, "電腦那邊沒有回應，沒有換成。常見於那個對話剛在電腦上打開、還沒講過話："
-                                "到電腦上先對它說一句話再試。") from None
+                                "到電腦上先對它說一句話再試。", claimed=CTL[ticket]["claimed"]) from None
     finally:
         CTL.pop(ticket, None)
+
+
+# ---------- 手機按停止 ----------
+# 以前是往桌面行程塞一句「立刻停下」（priority now）：多花一輪、模型還得回一句話。現在開一張停止票（跟換模型同一套：
+# 一次性、短時效、只認本伺服器開的），那個對話裡的 mod 攔下後先把正在前景跑的指令停掉、再呼叫 $.turn.abort，
+# 等同本人在電腦上按停止。
+# 用獨立行程實測：mod 一拿到票，0.1 秒內那一輪就結束（turn.complete 的 reason 是 aborted），票不會進到對話裡，
+# 紀錄檔不會留下收尾記號；排隊中的句子接著馬上開跑。
+# 跑到一半的前景指令（測的是 ping，Bash 與 PowerShell 兩種工具都測過）：只呼叫 $.turn.abort 的話，引擎不會結束它，
+# 而是移到背景繼續跑完、跑完還叫醒對話，模型接著做原本的事；桌面 app 的停止（SDK 的 interrupt）則是直接把指令結束掉。
+# 所以 mod 握著主對話每個前景 shell 呼叫（tool.call hook），票來了先讓那次呼叫提早回 deny——引擎就把底下的指令結束、
+# 不會移到背景——等它收掉（最多等 register.ts 的 CUT_WAIT）再中止回合。按停止之前就在背景的工作不碰。
+# 子代理在前景跑的指令不用 mod 管：中止主對話那一輪時引擎自己會連子代理帶指令一起結束（也實測過）。
+# 沒有新版 mod 的舊行程（mod 是開對話當下載入的）認不得這張票，呼叫端退回「塞一句話」保底。
+# 等 mod 回報幾秒。票送到 mod 手上就要 1.4～4.7 秒（實測，對話閒著或正在跑指令都一樣），
+# 再加 mod 等指令收掉的 CUT_WAIT（平常 0.1 秒內，上限 2 秒）；test_peer 有一條測試釘住這個關係
+STOP_WAIT = 8
+
+
+async def stop_send(sid):
+    """回 "aborted"（mod 把那一輪中止了）、"idle"（mod 說現在沒有回合在跑）、
+    "unsure"（mod 領了票卻沒回報結果：可能停了也可能沒有——這時不能再走保底，會變成兩條都做）、
+    None（票沒有被處理：那個行程沒有認這種票的 mod、沒人來領、mod 明說沒停成）→ 呼叫端才走保底。
+    伺服器這次啟動後完全沒收過那個行程的 mod 回報 → 當它沒有 mod，連票都不送：ctl_ready 只比啟動時間，
+    不代表真的載到 mod；沒人攔的票號訊息會原樣進到模型的對話，接著保底那句又進去一次。
+    （手機追蹤中的工作，有 mod 的話至少報過「手機那句抵達」；旁觀的停止鍵本來就要 mod 報「正在跑」才會亮。）"""
+    peer = live_peer_for(sid)
+    o, seen = OBS.get(sid), MODE_SEEN.get(sid)
+    started = (peer or {}).get("started") or 0
+    if not ((o and (o["last"] or 0) >= started / 1000) or (seen and seen[1] == started)):
+        return None
+    try:
+        r = await ctl_send(sid, [["stop", ""]], wait=STOP_WAIT)
+    except CtlError as e:
+        return "unsure" if e.claimed else None
+    if r.get("pending"):
+        return "unsure"
+    x = (r.get("results") or [{}])[0]
+    how = x.get("text") if isinstance(x, dict) and x.get("command") == "stop" and not x.get("error") else None
+    return how if how in ("aborted", "idle") else None
 
 
 def ctl_claim(ticket, sid):
@@ -417,13 +550,37 @@ HELD_DEAD = ("expired", "denied", "refused", "dropped")   # 這些回條＝那�
 # 其中只有 expired（沒人理、到期）才自動重送；denied 是本人在電腦上按了拒絕，重送等於繞過他的決定
 PEER_IDLE_GAP = 2.5       # end_turn 之後再安靜幾秒才算做完
 PEER_MAX_TAIL = 45 * 60
+PEER_GONE = "電腦那邊的對話已經關了，這句沒有執行。重開對話後再送一次。"
+# 引擎的去重（CLI 2.1.335 的行為）：同一個寄件者送來的內容跟它上一則一字不差、又在時窗內（預設 30 秒，從上一則被收下
+# 起算），直接丟掉並回 dropped 回條，drop_reason 寫 duplicate。跟停止無關，只是最常這樣遇到：按了停止、馬上重送同一句
+DROP_AFTER_STOP = "剛按完停止就送一模一樣的句子，電腦那邊會當成重複而丟掉，這句沒有執行。等幾秒再送，或改幾個字。"
+DROP_DUP = "這句跟手機上一句送的一模一樣、又送得很近，電腦那邊會當成重複而丟掉，這句沒有執行。等半分鐘再送，或改幾個字。"
+DROP_STOP_WITHIN = 60     # 上一輪被中止之後幾秒內算「剛按完停止」（比去重時窗寬一點）
 
 
-async def run_peer(run, text, peer, path, fallback=None):
+def _drop_says(sid, verdict, plain):
+    """那句被丟掉（dropped）怎麼跟本人說。verdict＝(回條狀態, 引擎寫的原因)。確定是「跟上一句一字不差」才換成白話，
+    其中 mod 報的上一輪是剛被中止的（停止票或在電腦上按 Esc）才說是按完停止；其餘原因（太頻繁、佇列滿…）照實說。"""
+    if tuple(verdict[:2]) != ("dropped", "duplicate"):
+        return plain
+    o = OBS.get(sid) or {}
+    stopped = (o.get("reason") == "aborted" and not o.get("executing")
+               and time.time() - (o.get("turn_at") or 0) < DROP_STOP_WITHIN)
+    return DROP_AFTER_STOP if stopped else DROP_DUP
+
+
+async def run_peer(run, text, peer, path, fallback=None, priority="next"):
     """把訊息直送進桌面開著的那個行程，然後尾讀 jsonl 把它的回覆播到手機。
-    pipe 開不起來（登記檔過期、行程剛死）→ 退回原本的 claude -p --resume（fallback=(mode, extra)）。"""
+    pipe 開不起來（登記檔過期、行程剛死）→ 退回原本的 claude -p --resume（fallback=(mode, extra)）。
+    priority：電腦那邊正忙時這句怎麼進去。"next"＝排在後面（預設，跟在電腦上打字一樣）；"now"＝打斷它先處理這句。"""
     msg_id = str(uuid.uuid4())
     run.peer_info = peer
+    run.peer_path = path   # 打斷時要知道紀錄檔寫到哪裡（peer_interrupt）
+    # 電腦那邊正在跑一輪時送的第一句（/api/send 回手機 queued:"main" 的那種；判斷只有它那一份，寫在 run.behind）：
+    # 這句排在那一輪後面，那一輪的收尾不是這句的收尾。落地之前不拿別的回合的 end_turn 收工，
+    # 改成跟排隊的句子同一套等法（見迴圈裡的 main_wait）
+    behind = bool(getattr(run, "behind", False))
+    run.main_text = text   # 原文：落地通知與開房接回時給手機畫那句（見 api.history 的 run.waiting）
     fut = asyncio.get_event_loop().create_future()
     _peer["status"][msg_id] = fut
     _peer["inflight"].setdefault(run.sid, []).append(msg_id)
@@ -437,7 +594,7 @@ async def run_peer(run, text, peer, path, fallback=None):
         _peer["sent"][msg_id] = (run.sid, _mode_key(run.sid, peer), sent_mode)
         try:
             await asyncio.to_thread(_pipe_send, peer["sock"],
-                                    _peer_frames(peer, run.sid, text, "next", msg_id, mode=sent_mode))
+                                    _peer_frames(peer, run.sid, text, priority, msg_id, mode=sent_mode))
         except OSError as e:
             # 登記檔還在但 pipe 已經不見（行程剛結束/卡死）→ 當作桌面沒開著，走原本的路
             log.warning("peer pipe unusable for %s (%s); falling back to claude -p", run.sid, e)
@@ -466,10 +623,10 @@ async def run_peer(run, text, peer, path, fallback=None):
             _peer["sent"][msg_id] = (run.sid, _mode_key(run.sid, peer), sent_mode)
             try:
                 await asyncio.to_thread(_pipe_send, peer["sock"],
-                                        _peer_frames(peer, run.sid, text, "next", msg_id, mode=sent_mode))
+                                        _peer_frames(peer, run.sid, text, priority, msg_id, mode=sent_mode))
             except OSError:
                 await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
-                                  "error": "要重送時電腦那邊的對話已經關了。這句沒有執行，請再送一次。"})
+                                  "error": "要重送時電腦那邊的對話已經關了。這句沒有執行，請再送一次。", "unrun": True})
                 return False
             return True
 
@@ -489,12 +646,15 @@ async def run_peer(run, text, peer, path, fallback=None):
             status = await first_status()
             if status == "mismatch":
                 await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
-                                  "error": "電腦那邊的權限模式一直在變，這句沒有送進去。再送一次。"})
+                                  "error": "電腦那邊的權限模式一直在變，這句沒有送進去。再送一次。", "unrun": True})
                 return
         log.info("peer send %s -> %s (%s, as %s)", run.sid, status, peer["name"], sent_mode)
+        # done 帶 "unrun": True＝這句確定沒執行、之後也不會執行（拒收、作廢、被擋下沒留副本）：手機在那句泡泡上標小字、
+        # 不再等紀錄認領。還扣在電腦那邊（之後可能被放行）、收下了但沒動靜、例外的都不帶——那些不算確定
         if status not in ("delivered", "unknown", "held"):
+            why = (_peer["verdict"].get(msg_id) or ("", ""))[1]
             await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
-                              "error": f"桌面那邊拒收（{status}）"})
+                              "error": _drop_says(run.sid, (status, why), f"桌面那邊拒收（{status}）"), "unrun": True})
             return
 
         # 尾讀 jsonl：看到我們的訊息落地 → 看它回 → end_turn 後安靜一下就算做完
@@ -503,6 +663,8 @@ async def run_peer(run, text, peer, path, fallback=None):
         ours_landed = False  # 我們這句真的寫進紀錄檔了（seen_ours 只代表「有人在回」，電腦那邊正忙時別的回合也算）
         grew = False        # 送出後紀錄檔有沒有長過：完全沒長＝桌面收下了卻沒執行
         ended_at = None
+        ended_pos = None    # 設下 ended_at 的那筆 end_turn 在紀錄檔裡的位置；不是從紀錄讀來的（停止當下設的）就是 None
+        main_since = started   # behind 的第一句從什麼時候起算「沒動靜」（mod 確認還在忙就往後延）
         last_change = time.time()
         tool_status = {}
         held_said = False
@@ -510,8 +672,21 @@ async def run_peer(run, text, peer, path, fallback=None):
         park_n = 0          # 扣住當下本人插話過幾次：之後又插話就不自動重送（免得舊的一句晚幾分鐘才冒出來）
         resent = False
         mm_again = False
+        busy_said = False   # 「電腦那邊正在忙」只說一次
+        busy_ok = 0         # mod 上次確認「正在跑別的回合」的時刻：從那時起再過一個 PEER_FIRST_WAIT 才重新判斷沒動靜
+        stopped = None      # 被停止票中止的那一輪（mod 報的 id）：它的殘筆不准把收尾記號清掉，直到 mod 報另一輪開跑。None＝沒有
+        stop_mark = None    # 停止當下設的那個收尾記號：之後 ended_at 還是它＝沒有別的回合自己收過尾
+        main_body = _body(text)
+
+        def other_turn(turn):
+            """mod 說現在正在跑的，是不是 turn 以外的另一輪（那一輪自己的結束回報還在路上時 id 不變，不算）。"""
+            o = OBS.get(run.sid) or {}
+            return bool(o.get("executing") and o.get("turn_id") != turn)
+
         while True:
             await asyncio.sleep(1.0)
+            # 還有句子沒落地時，先問電腦那個行程還在不在。要趕在讀紀錄之前問：確定它不在了，這一圈讀到的就是它寫下的全部
+            dead = ((behind and not ours_landed) or bool(getattr(run, "queued", None))) and not _pid_alive(peer.get("pid"))
             if status == "unknown" and fut.done() and not fut.cancelled():   # 重送之後 mod 才報的「抵達」
                 status = fut.result()
                 if status == "mismatch":
@@ -520,7 +695,7 @@ async def run_peer(run, text, peer, path, fallback=None):
                     if mm_again or not await resend():
                         if mm_again:
                             await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
-                                              "error": "電腦那邊的權限模式一直在變，這句沒有送進去。再送一次。"})
+                                              "error": "電腦那邊的權限模式一直在變，這句沒有送進去。再送一次。", "unrun": True})
                         return
                     mm_again, status, started = True, "unknown", time.time()
             if parked is not None and (_peer["verdict"].get(msg_id) or ("",))[0] == "delivered":
@@ -538,15 +713,40 @@ async def run_peer(run, text, peer, path, fallback=None):
                     chunk = f.read(size - offset)
                 # 只處理完整的行，半行留到下次（不能 continue：下面的 held 判斷與各種結束條件每圈都要跑到）
                 nl = chunk.rfind(b"\n")
+                pos = offset   # 下一行在檔案裡的位置
                 if nl >= 0:
                     offset += nl + 1
                     last_change = time.time()
-                for line in chunk[:nl].decode("utf-8", "replace").splitlines() if nl >= 0 else ():
+                for line in chunk[:nl].split(b"\n") if nl >= 0 else ():   # 照換行位元組切，見 history.tail_items
+                    at, pos = pos, pos + len(line) + 1
+                    line = line.decode("utf-8", "replace")
                     rec = _loads(line)
                     if not rec:
                         continue
-                    if msg_id in line and not ours_landed:
-                        ours_landed, ended_at = True, None   # 這句落地了：在它之前收尾的回合不算
+                    # 落地＝這筆紀錄帶著那句的編號（工具之間被送進這一輪，或那一輪結束後另開一輪）。跟別句併成一筆時
+                    # 第二句以後只剩內文（見 _merged_bodies）：靠內文認，認到一份就劃掉一份，兩句一字不差也各認各的。
+                    # 第一句（main）與排隊的句子同一套；落地之前讀到的收尾記號不算（那是別的回合的）
+                    bodies = _merged_bodies(rec)
+                    waiting = [] if ours_landed else [("main", msg_id, main_body)]
+                    waiting += [(m, m, getattr(run, "queued_body", {}).get(m, "")) for m in getattr(run, "queued", ())]
+                    for name, mid, body in waiting:
+                        if body.strip() and body.strip() in bodies:
+                            bodies.remove(body.strip())
+                        elif mid not in line:
+                            continue
+                        if name == "main":
+                            ours_landed = True
+                        else:
+                            run.queued.pop(mid)
+                        ended_at = None
+                        # body＝那句的原文：手機畫面上找不到那顆泡泡（排隊中離開再回來）時照它補畫
+                        await _emit(run, {"kind": "queued", "mid": name, "state": "landed",
+                                          "body": text if name == "main" else getattr(run, "queued_text", {}).get(mid, "")})
+                    for m in [m for m in getattr(run, "now_mids", ()) if m in line]:
+                        # 打斷那句落地了：在它之前讀到的收尾記號是被打斷那一輪的。按下打斷的那一瞬間舊那一輪剛好自己
+                        # 收尾時，那個記號寫在「送出前的位置」之後，光看 reset_pos 會把它當成新一輪的收尾而提早收工
+                        run.now_mids.remove(m)
+                        ended_at = None
                     rt = rec.get("type")
                     msg = rec.get("message") or {}
                     if rt == "user":
@@ -571,9 +771,27 @@ async def run_peer(run, text, peer, path, fallback=None):
                                 await _emit(run, {"kind": "ctx", "tokens": tok, "window": win,
                                                   "pct": round(tok * 100 / win)})
                         if msg.get("stop_reason") in ("end_turn", "stop_sequence"):
-                            ended_at = time.time()
-                        else:
-                            ended_at = None
+                            # 打斷送出之前就寫下的收尾記號是被打斷那一輪的，不算（晚一圈才讀到也一樣）
+                            if at >= (getattr(run, "reset_pos", None) or 0):
+                                ended_at, ended_pos = time.time(), at
+                        elif stopped is None or other_turn(stopped):
+                            ended_at = stopped = None
+                        # 否則是被中止那一輪的殘筆（可能比停止的回報晚一點才落檔）：照樣播到手機，收尾記號留著
+            aborted = getattr(run, "stop_aborted", None)
+            if aborted:
+                # 停止票中止了那一輪（等同按 Esc）。中止不會在紀錄檔留下收尾記號：從這一刻當它收尾了，不然會一路追到
+                # PEER_MAX_TAIL。一定要放在讀完這一圈的紀錄之後：模型正在輸出時被中止，引擎當下會補寫沒有 stop_reason
+                # 的 assistant 紀錄（實測：空的 thinking＋已輸出的半段文字）；先設收尾記號再讀到它們，記號就被洗掉了。
+                # 例外：排隊的句子在中止後馬上接著開跑——mod 已經報了另一輪在跑，就等那一輪自己收尾
+                run.stop_aborted = None
+                if not other_turn(aborted):
+                    ended_at = stop_mark = last_change = time.time()
+                    ended_pos, stopped = None, aborted
+            if stopped is not None and ended_at is not None and ended_at == stop_mark and other_turn(stopped):
+                # 排隊的句子在中止後馬上接著開跑，但 mod 的「另一輪開跑」比紀錄晚零點幾秒才到：上面那一圈已經把收尾記號
+                # 設回去了（那句的落地才剛把它清掉）。記號是停止當下設的、不是那一輪自己收的尾——撤掉，等新的一輪自己收尾，
+                # 不然模型想超過 PEER_IDLE_GAP 才有第一筆輸出時手機就先收工了
+                ended_at = stopped = None
             # 收件端 CLI 的回條才是結論：mod 先報「抵達」，閘門接著才決定收下還是扣住，held 會晚幾毫秒到
             vstat, vwhy = _peer["verdict"].get(msg_id) or ((status, "") if status == "held" else ("", ""))
             if ours_landed or vstat == "delivered":
@@ -611,7 +829,8 @@ async def run_peer(run, text, peer, path, fallback=None):
                     await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
                                       "error": "扣在電腦那邊的那句已經作廢，沒有執行。" if vstat == "expired"
                                       else "電腦那邊拒絕了這句，沒有執行。" if vstat == "denied"
-                                      else f"電腦那邊沒有收下這句（{vstat}），沒有執行。"})
+                                      else _drop_says(run.sid, (vstat, vwhy), f"電腦那邊沒有收下這句（{vstat}），沒有執行。"),
+                                      "unrun": True})
                     return
                 if getattr(run, "interrupt_n", 0) != park_n:
                     # 扣住期間本人又送了別的（插話）：舊那句不補送，繼續追蹤插話那句的回覆。
@@ -629,39 +848,109 @@ async def run_peer(run, text, peer, path, fallback=None):
                     log.info("peer send %s: held copy expired, resent as %s", run.sid, sent_mode)
                     await _emit(run, {"kind": "note", "text": "扣住的那句已經作廢，改用對的權限模式重送了。"})
                     parked, resent, status, started, ended_at = None, True, "unknown", time.time(), None
-            for mid in list(getattr(run, "interrupt_mids", ())):   # 插話／停止也可能被扣住：不能靜靜吞掉
+            for mid in list(getattr(run, "interrupt_mids", ())):   # 插話／停止／排隊也可能被扣住：不能靜靜吞掉
                 v = _peer["verdict"].pop(mid, None)
-                if v and v[0] == "held":
-                    run.interrupt_mids.remove(mid)
-                    _peer["sent"].pop(mid, None)
-                    await _emit(run, {"kind": "note",
-                                      "text": "剛才那次插話／停止被電腦那邊扣住了，沒有送進去。"
-                                              + ("權限模式對不上，已記下對的，現在再按一次會過。先前那次最多 5 分鐘作廢；"
-                                                 "這段時間電腦那邊若切換權限模式，它會再跑一次。"
-                                                 if PARITY_MARK in v[1] else "到電腦上那個對話處理。")})
+                queued = mid in getattr(run, "queued", ())   # 排隊的句子講在它自己的泡泡上（queued 事件），不用插話那句話
+                if not v or not (v[0] == "held" or (queued and v[0] in HELD_DEAD)):
+                    continue
+                run.interrupt_mids.remove(mid)
+                _peer["sent"].pop(mid, None)
+                if queued:
+                    run.queued.pop(mid)   # 不佔著這個工作等它
+                if v[0] != "held":
+                    # unrun：確定沒執行、之後也不會（同 done 事件的 unrun）——手機標「電腦那邊沒有執行」，不再等紀錄認領
+                    await _emit(run, {"kind": "queued", "mid": mid, "state": "failed", "unrun": True,
+                                      "text": _drop_says(run.sid, v, f"電腦那邊沒有收下排隊的那句（{v[0]}），沒有執行。")})
+                    continue
+                again = "再送一次" if queued else "再按一次"
+                why = ((f"權限模式對不上，已記下對的，現在{again}會過。先前那次最多 5 分鐘作廢；"
+                        "這段時間電腦那邊若切換權限模式，它會再跑一次。")
+                       if PARITY_MARK in v[1] else "到電腦上那個對話處理。")
+                if queued:
+                    await _emit(run, {"kind": "queued", "mid": mid, "state": "held",
+                                      "text": "排隊的那句被電腦那邊扣住了，沒有送進去。" + why})
+                else:
+                    await _emit(run, {"kind": "note", "text": "剛才那次插話／停止被電腦那邊扣住了，沒有送進去。" + why})
             now = time.time()
             if getattr(run, "ended_at_reset", False):
-                # 剛打斷／插話：舊的 end_turn 不算數，等新一輪
+                # 剛打斷／插話：打斷之前的 end_turn 不算數，等新一輪（排隊不走這裡，見 peer_interrupt）。
+                # 打斷之後才寫的要留著：新的一輪可能在這一圈之內就整輪回完，連它一起清掉就再也等不到收尾。
+                # 不知道打斷當下寫到哪裡（reset_pos 是 None）就照舊：已經讀到的一律不算
                 run.ended_at_reset = False
-                ended_at = None
+                cut = getattr(run, "reset_pos", None)
+                if cut is None or ended_pos is None or ended_pos < cut:
+                    ended_at = None
                 last_change = now
-            if ended_at and now - last_change >= PEER_IDLE_GAP and parked is not None \
+            # 還沒落地的句子：電腦正忙時送的第一句（叫 main；被扣住的走上面那幾套，不算在排隊）與之後排隊的
+            main_wait = behind and not ours_landed and parked is None and not held
+            # （started 在重送、放行時會重設：第一句的「沒動靜」也跟著從那時起算）
+            pending = ([("main", max(main_since, started))] if main_wait else []) + list(getattr(run, "queued", {}).items())
+            gone = dead and bool(pending)   # 電腦那個行程不在了：這幾句不可能再被執行，當下就講，不用等「沒動靜」
+            for mid, since in pending:
+                # 一直沒落地。紀錄檔還在長＝那邊還在做事，繼續等；安靜了一個 PEER_FIRST_WAIT 才問 mod
+                if not gone and now - max(since, last_change) <= PEER_FIRST_WAIT:
+                    continue
+                busy = None if gone else _busy(run.sid, peer)
+                if busy:   # 確認還在跑（例如一個很久的指令）：排隊是正常的，過一陣子再看
+                    if mid == "main":
+                        main_since = now
+                    else:
+                        run.queued[mid] = now
+                    continue
+                if mid == "main":
+                    behind = main_wait = False   # 不等它了；它的說明講在那句泡泡上
+                else:
+                    run.queued.pop(mid)
+                    run.interrupt_mids.remove(mid)
+                    _peer["sent"].pop(mid, None)
+                await _emit(run, {"kind": "queued", "mid": mid, **(
+                    {"state": "failed", "unrun": True, "text": PEER_GONE} if gone else
+                    # 手機只能說「紀錄裡找不到它」：引擎換一種方式把它併進別的回合時這裡認不出來，不能斬釘截鐵叫人重送
+                    {"state": "failed", "text": "排隊的那句看起來沒有被處理：電腦那邊已經沒有在忙，紀錄裡卻找不到它。"
+                                                "先看上面的回覆有沒有回到這句，沒有再送一次；還是不行就到電腦上直接輸入。"}
+                    if busy is False else
+                    # 沒有（新版）觀測 mod：分不出「還在忙」跟「沒收到」。說失敗會讓人重送、兩句都跑，所以只說不追了
+                    {"state": "unknown", "text": "排隊的那句還沒輪到（電腦那邊可能還在忙），手機先不追它了。"
+                                                 "之後回來這個聊天室會看到結果；先別重送，不然可能跑兩次。"})})
+            if gone and not ours_landed and pending[0][0] != "main":
+                # 第一句不在排隊的名單裡（被扣住等核准、或不是排在別的回合後面）但也還沒落地：行程不在了它一樣不會執行。
+                # 不講的話工作安靜收掉，那句泡泡停在排隊中，手機收工時還會說「之後回來會看到結果；先別重送」
+                await _emit(run, {"kind": "queued", "mid": "main", "state": "failed", "unrun": True, "text": PEER_GONE})
+            queued_left = main_wait or bool(getattr(run, "queued", None))   # 還有句子沒落地：這個工作不能收
+            if gone or (pending and pending[0][0] == "main" and not queued_left):
+                # 行程不在了；或第一句不等了、後面也沒有排隊的：沒有東西可追了。別的回合有沒有留下收尾記號都一樣收工
+                # （電腦那一輪是被按 Esc 停掉的就不會有）。說明已經講在那幾句泡泡上，收尾不再重複一段
+                await _emit(run, {"kind": "done", "ok": True, "sid": run.sid, "error": ""})
+                return
+            if ended_at and now - last_change >= PEER_IDLE_GAP and parked is not None and not queued_left \
                     and getattr(run, "interrupt_n", 0) != park_n:
                 # 扣住期間本人又送了別的，那一輪已經回完：收工，不佔著聊天室等舊那句作廢
                 await _emit(run, {"kind": "done", "ok": True, "sid": run.sid,
                                   "error": "先前被扣住的那句沒有執行，也不會自動重送（最多 5 分鐘後作廢）。"})
                 return
-            if ended_at and now - last_change >= PEER_IDLE_GAP and parked is None:   # 扣住期間別的回合收尾不算我們的
+            if ended_at and now - last_change >= PEER_IDLE_GAP and parked is None and not queued_left:
+                # （扣住期間別的回合收尾不算我們的）
                 await _emit(run, {"kind": "done", "ok": True, "sid": run.sid, "error": ""})
                 return
-            if not seen_ours and not grew and not held and status == "delivered" and now - started > PEER_FIRST_WAIT:
+            waited = now - max(started, busy_ok)
+            if not seen_ours and parked is None and not held and waited > PEER_FIRST_WAIT and _busy(run.sid, peer):
+                # 沒動靜，但 mod 確認電腦那邊正在跑別的回合（例如一個很久的指令）：這句只是排在後面，不是出問題。
+                # 中性地說一次，繼續追到它落地；那一輪結束後還是沒動靜，才輪到下面兩條
+                busy_ok = now
+                if not busy_said:
+                    busy_said = True
+                    await _emit(run, {"kind": "note", "text": "電腦那邊正在忙，這句排在後面，它忙完就會處理。"
+                                                              "可以先離開，之後回來這個聊天室會看到結果。"})
+            elif main_wait:
+                pass   # 排在別的回合後面的第一句：上面那套在管（別的回合有沒有輸出過都一樣），不走下面兩條「沒動靜」
+            elif not seen_ours and not grew and not held and status == "delivered" and waited > PEER_FIRST_WAIT:
                 # 保底：桌面回「已收到」但整段時間紀錄檔一個字都沒多，也沒有 held 回條。不能回「之後回來就會看到結果」。
                 # （先前連送五句石沉大海那次，真因是模式類別對不上被扣住，現在走上面 held 那條；這裡留給原因不明的。）
                 await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
                                   "error": "電腦那邊收下了這句，但完全沒有動靜，這句沒有被執行。"
                                            "再送一次；還是不行就到電腦上直接輸入。"})
                 return
-            if not seen_ours and parked is None and now - started > PEER_FIRST_WAIT:
+            elif not seen_ours and parked is None and waited > PEER_FIRST_WAIT:
                 await _emit(run, {"kind": "done", "ok": True, "sid": run.sid,
                                   "error": "桌面那邊還沒開始處理（可能在等你核准，或它正忙）。之後回來這個聊天室就會看到結果。"})
                 return

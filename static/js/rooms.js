@@ -17,8 +17,9 @@ function renderPermBanner() {
   const p = pendingPerms[0];
   const room = rooms.find((r) => (r.gen_sids || [r.sid]).includes(p.sid));
   const isAsk = p.tool === "AskUserQuestion";
+  // 不只危險指令：電腦跳的任何確認框（改檔、讀網頁、外掛工具、核准計畫）都會在這裡等
   bar.innerHTML = (isAsk ? icon("help") : icon("alert")) + (pendingPerms.length > 1 ? pendingPerms.length + " 個對話" : "「" + esc(room ? room.title : "某個對話") + "」") +
-    (isAsk ? "在等你回答問題" : "在等你授權危險指令") + " <span>點這裡去按</span>";
+    (isAsk ? "在等你回答問題" : "在等你授權") + " <span>點這裡去按</span>";
   bar.onclick = () => { if (room) openRoom(room); };
 }
 

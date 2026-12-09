@@ -122,14 +122,18 @@ function lockCard(card, note) {
 
 /* ---------- 逐項授權卡（先問我模式／危險指令，桌面 session 的也會出現在這） ---------- */
 function permNote(decision, by, tool) {
+  // 沒人看著的 claude -p 等滿 24 小時：那種對話沒有桌面的框，不能說「改由桌面處理」（伺服器記成 expired）
+  if (by === "expired") return tool === "AskUserQuestion" ? "太久沒有人答，這題已經放掉了" : "太久沒有人按，這題已經放掉了";
   if (tool === "AskUserQuestion") {
     if (by === "desktop") return "已在桌面回答了";
     if (by === "timeout" || decision === "ask") return "太久沒人答，改由桌面 App 自己問";
     return decision === "deny" ? "（已跳過）" : "已回答";
   }
   const who = by === "desktop" ? "已在桌面按了：" : by === "timeout" ? "沒人按，改由桌面 App 自己問：" : "";
-  if (decision === "allow") return who + "已允許";
-  if (decision === "deny") return who + "已拒絕";
+  const plan = tool === "ExitPlanMode";
+  if (decision === "allow_all") return "已允許（之後不再問）";
+  if (decision === "allow") return who + (plan ? "已核准計畫" : "已允許");
+  if (decision === "deny") return who + (plan ? "先不核准" : "已拒絕");
   // 授權卡 mod 在桌面先按時只知道「桌面處理了」，不知道按了允許還是拒絕（mods/perm）
   if (decision === "ask") return by === "desktop" ? "已在桌面處理了" : "太久沒人按，改由桌面 App 的確認框處理";
   return who || null;
@@ -137,8 +141,9 @@ function permNote(decision, by, tool) {
 
 function renderPermCard(it, parent) {
   if (it.tool === "AskUserQuestion" && it.questions) {
-    // 桌面正在跑的對話問選擇題：桌面 App 也跳了同一題，先答的算數；答案走授權通道回填
-    const qc = buildAskCard(it.questions, icon("help") + "桌面的對話想問你（桌面也跳了同一題，先答的算數）", (answers, freeText, skipped) => {
+    // 桌面正在跑的對話問選擇題：答案走授權通道回填。「桌面也跳了」只在有人操作的對話才屬實（排程的 claude -p 沒有框）
+    const both = it.attended ? "（桌面也跳了同一題，先答的算數）" : "";
+    const qc = buildAskCard(it.questions, icon("help") + "桌面的對話想問你" + both, (answers, freeText, skipped) => {
       postCard(qc, "/api/perm/" + it.perm_id + "/answer",
         { decision: skipped ? "deny" : "allow", answers: answers || {}, free_text: freeText || "" },
         () => lockPermCard(it.perm_id, skipped ? "（已跳過）" : "已回答"));
@@ -151,22 +156,50 @@ function renderPermCard(it, parent) {
   const card = document.createElement("div");
   card.className = "msg ai ask-card perm-card";
   card.dataset.permId = it.perm_id;
+  const plan = it.tool === "ExitPlanMode";
+  // 只在有人操作的對話（mod 判斷 attended）才屬實；排程、腳本的 claude -p 沒有框可按
+  const both = it.source === "desktop" && it.attended ? "（桌面也跳了同一個框，先按的算數）" : "";
   const head = it.reason
-    ? icon("alert") + (it.source === "desktop" ? "桌面正在跑的對話碰到危險指令，要放行嗎？（桌面也跳了同一個框，先按的算數）" : "危險指令，要放行嗎？")
-    : icon("lock") + "它想做這件事，可以嗎？";
+    ? icon("alert") + (it.source === "desktop" ? "桌面正在跑的對話碰到危險指令，要放行嗎？" + both : "危險指令，要放行嗎？")
+    : icon("lock") + (plan ? "它擬好計畫了，要照這個做嗎？" : "它想做這件事，可以嗎？") + both;
+  // 內容全來自模型的工具輸入：一律 esc／textContent，不當 HTML
   card.innerHTML =
     '<div class="ask-head">' + head + "</div>" +
     (it.reason ? '<div class="perm-reason">' + esc(it.reason) + "</div>" : "") +
-    '<div class="ask-tag">' + esc(it.tool || "工具") + "</div>" +
+    '<div class="ask-tag">' + esc(it.label || it.tool || "工具") + "</div>" +
     (it.detail ? '<div class="ask-question">' + esc(it.detail) + "</div>" : "") +
-    (it.preview && it.preview !== it.detail ? '<pre class="perm-preview">' + esc(it.preview) + "</pre>" : "") +
+    '<div class="perm-sections"></div>' +
     '<div class="perm-btns">' +
-      '<button class="ask-opt perm-allow"><b>允許</b></button>' +
-      '<button class="ask-opt perm-deny"><b>拒絕</b></button>' +
+      '<button class="ask-opt perm-allow"><b>' + (plan ? "核准計畫" : "允許") + "</b></button>" +
+      '<button class="ask-opt perm-deny"><b>' + (plan ? "先不要" : "拒絕") + "</b></button>" +
     "</div>" +
     (it.source === "desktop" ? "" : '<button class="ask-skip perm-all">這次工作剩下的全部允許（不再問）</button>');
+  // 長內容（改了什麼、計畫全文、外掛工具的輸入）一段一段畫，太長就在框裡捲；重啟前落地的舊卡只有 preview
+  const sections = it.sections && it.sections.length ? it.sections
+    : it.preview && it.preview !== it.detail ? [{ label: "", text: it.preview }] : [];
+  const box = card.querySelector(".perm-sections");
+  // 有哪一段的中間被省略了：在最上面明講少了幾個字（省略那句本身埋在一萬五千字之後，不捲到看不到）。允許鍵照樣能按
+  const cut = sections.reduce((n, s) => n + (Number(s.omitted) || 0), 0);
+  if (cut) {
+    const w = document.createElement("div");
+    w.className = "perm-reason perm-cut";
+    w.textContent = "內容太長：手機只顯示開頭和結尾，中間有 " + cut + " 字沒顯示。完整內容要到電腦上看。";
+    card.querySelector(".ask-head").after(w);
+  }
+  for (const s of sections) {
+    if (s.label) {
+      const l = document.createElement("div");
+      l.className = "perm-label";
+      l.textContent = s.label;
+      box.appendChild(l);
+    }
+    const pre = document.createElement("pre");
+    pre.className = "perm-preview";
+    pre.textContent = s.text;
+    box.appendChild(pre);
+  }
   const submit = (decision) => postCard(card, "/api/perm/" + it.perm_id + "/answer", { decision },
-    () => lockPermCard(it.perm_id, decision === "deny" ? "已拒絕" : decision === "allow_all" ? "已允許（之後不再問）" : "已允許"));
+    () => lockPermCard(it.perm_id, permNote(decision, "phone", it.tool)));
   card.querySelector(".perm-allow").onclick = () => submit("allow");
   card.querySelector(".perm-deny").onclick = () => submit("deny");
   const allBtn = card.querySelector(".perm-all");

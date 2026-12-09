@@ -6,11 +6,14 @@
 標準庫 sqlite3，WAL，單一連線加鎖；每筆寫入都很小，直接在 event loop 上同步做。
 """
 import json
+import logging
 import sqlite3
 import threading
 import time
 
 from .config import BASE
+
+log = logging.getLogger("claude_chat.store")
 
 DB_PATH = BASE / "state.sqlite"
 
@@ -86,6 +89,8 @@ def init(path=None):
         _conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA synchronous=NORMAL")
+        # 刪掉或改寫的內容，原本那幾頁用零蓋掉：授權卡答完清掉的全文不能還躺在檔案裡等著被備份走（見 pending_scrub）
+        _conn.execute("PRAGMA secure_delete=ON")
         _conn.executescript(_SCHEMA)
     return _conn
 
@@ -178,6 +183,52 @@ def pending_put(pid, kind, run_id, sid, payload):
 
 def pending_answer(pid, answer, by):
     _q("UPDATE pending SET answer=?, by=? WHERE id=?", (json.dumps(answer, ensure_ascii=False), by, pid))
+    try:
+        pending_scrub(pid)
+    except Exception as e:
+        # 清全文是善後：它失敗不能讓「答案已記下」變成例外——答卡的端點會回 500、手機顯示「沒送到」把按鈕開回來，
+        # 但允許其實已經生效。這次沒清到的全文留到七天後 prune 刪掉
+        log.warning("pending_scrub failed for %s: %s", pid, e)
+
+
+# 授權卡裡從工具輸入抄來的長內容（寫檔全文、改檔前後、完整指令…）。卡片答完或作廢就用不到了：
+# 手機那一小時內看的是記憶體那份，重啟只載回沒答的卡。留標題、工具名、重點那一行、答案（不要把寫檔全文留七天）
+# 欄位留著、內容清空（不是把鍵刪掉）：清過的列萬一被重啟載回，畫卡片的程式照樣讀得到這幾個鍵。
+# 重點那一行只留 160 字：Bash 本來就只有 160 字，但外掛工具、讀網頁、上網搜尋的「重點」是整段輸入或整條網址
+_SCRUB_KEYS = {"sections": [], "command": None, "preview": ""}
+DETAIL_KEEP = 160
+
+
+def _scrubbed(d):
+    out = {**d, **{k: v for k, v in _SCRUB_KEYS.items() if k in d}}
+    if isinstance(out.get("detail"), str):
+        out["detail"] = out["detail"][:DETAIL_KEEP]
+    return out
+
+
+def pending_scrub(pid):
+    """把這張卡在 pending 與 run_events（手機工作的事件流）裡落地的長內容清掉。"""
+    r = _q("SELECT payload, run_id, sid FROM pending WHERE id=?", (pid,)).fetchone()
+    if not r:
+        return
+    card = json.loads(r[0])
+    _q("UPDATE pending SET payload=? WHERE id=?", (json.dumps(_scrubbed(card), ensure_ascii=False), pid))
+    # 卡片會進它自己那個手機工作的事件流；桌面對話的卡也會塞進同房正在跑的手機工作（記在卡片的 shown_in；
+    # 舊卡沒記就照 sid 找）：只翻這幾個 run，不掃整張表
+    for run_id, seq, payload in _q(
+            "SELECT run_id, seq, payload FROM run_events"
+            " WHERE (run_id IN (?, ?) OR run_id IN (SELECT run_id FROM runs WHERE sid=?)) AND instr(payload, ?) > 0",
+            (r[1], card.get("shown_in"), r[2], json.dumps(pid))).fetchall():
+        ev = json.loads(payload)
+        if ev.get("kind") == "perm" and ev.get("perm_id") == pid:
+            _q("UPDATE run_events SET payload=? WHERE run_id=? AND seq=?",
+               (json.dumps(_scrubbed(ev), ensure_ascii=False), run_id, seq))
+    # 改寫前的內容還在 WAL 檔裡：併回主檔並把 WAL 截掉（有別的連線正在讀時併不完，下一次再併）
+    # 同一條連線上有別的執行緒查詢讀到一半時，這句會丟 database table is locked：不算失敗，下一次再併
+    try:
+        _q("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
 
 
 def pending_touch(pid):

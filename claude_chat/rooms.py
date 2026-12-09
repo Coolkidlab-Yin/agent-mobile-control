@@ -481,8 +481,16 @@ def scan_rooms(show_all=False):
         room["desktop"] = bool(reg)                      # 桌面 app 登錄裡有它
         room["app"] = any(x in app_sids for x in sids)   # 是從手機開的
         room["busy"] = (time.time() - fi["mtime"]) < BUSY_WINDOW   # 桌面那邊正在寫＝工作中
+        if room["live"]:
+            # 電腦上開著、而且那個行程有 mod 在回報：執行中聽 mod 的（壓縮、背景通知也會動檔案，看時間會誤判）。
+            # 晚載：peer → runner → rooms 會繞成圈
+            from .peer import desk_activity, live_peer_for
+            act = next((a for a in (desk_activity(x, live_peer_for(x)) for x in sids if x in live) if a["mod"]), None)
+            if act:
+                room["busy"] = act["executing"]
         if reg:
             room["_local"], room["_parent"], room["_desk"] = reg.get("local_id"), reg.get("parent"), reg.get("title", "")
+            room["_seen"] = reg.get("last") or 0
             room["child_kind"] = reg.get("kind") or ""   # fork（手動分出）／side（旁開的子任務）
             if reg.get("created"):
                 # 桌面分支的紀錄檔會把父對話的舊訊息一起複製過來，檔頭時間是父對話的；登錄檔的建立時間才是分出那一刻
@@ -510,12 +518,23 @@ def scan_rooms(show_all=False):
         desk = room.pop("_desk", None)
         if t and t.get("title") and (t.get("desk") is None or desk is None or desk == t["desk"]):
             room["title"] = t["title"]
-    # 子對話對到父對話那間房，手機才排得到它正下方；父對話被封存不在清單裡就只留標題
-    by_local = {r["_local"]: r for r in rooms if r.get("_local")}
-    # 桌面對話 /clear 前的舊段落（登錄檔已經換到新紀錄檔）：併回同一間，名字跟著桌面走
+    # 子對話對到父對話那間房，手機才排得到它正下方；父對話被封存不在清單裡就只留標題。
+    # 同一個桌面對話對到好幾筆登錄（換過帳號：舊帳號資料夾留著凍結的一份）時，最近有動靜的那筆當代表——跟 moved_to
+    # 同一條規則，兩筆一樣新分不出來就各自一間（tied）
+    by_local, tied = {}, set()
+    for r in rooms:
+        loc, cur = r.get("_local"), by_local.get(r.get("_local"))
+        if loc and (cur is None or r["_seen"] > cur["_seen"]):
+            by_local[loc] = r
+            tied.discard(loc)
+        elif loc and r["_seen"] == cur["_seen"]:
+            tied.add(loc)
+    # 桌面對話 /clear 前的舊段落（登錄檔已經換到新紀錄檔）、凍結在舊帳號的那段：併回同一間，名字跟著桌面走。
+    # 凍結的那段不併的話在清單上自己一間，點進去又一律被帶到最新那段，等於打不開
     gens = desktop_gens()
-    for room in [r for r in rooms if not r.get("_local") and r.get("engine") == "claude"]:
-        cur = by_local.get(gens.get(room["sid"]))
+    for room in [r for r in rooms if r.get("engine") == "claude" and r.get("_local") not in tied
+                 and by_local.get(r.get("_local")) is not r]:
+        cur = by_local.get(room.get("_local") or gens.get(room["sid"]))
         if cur and cur is not room:
             cur["gen_sids"] = (cur.get("gen_sids") or [cur["sid"]]) + (room.get("gen_sids") or [room["sid"]])
             cur["generations"] = len(cur["gen_sids"])
@@ -525,6 +544,7 @@ def scan_rooms(show_all=False):
     reg_titles = {s.get("local_id"): s.get("title", "") for s in sessions.values() if s.get("local_id")}
     for room in rooms:
         room.pop("_local", None)
+        room.pop("_seen", None)
         pl = room.pop("_parent", None)
         if pl:
             p = by_local.get(pl)
@@ -537,6 +557,28 @@ def scan_rooms(show_all=False):
 def _safe_name(v, pattern):
     """單一路徑片段的檢查：形狀對，而且不是 . 或 ..（會跳出目錄）。"""
     return bool(re.fullmatch(pattern, v or "")) and v not in (".", "..")
+
+
+def moved_to(slug, sid):
+    """桌面對話清過（/clear、自動交接）之後會換一個新的紀錄檔：sid 若是某個桌面對話的舊段，回它現在那段
+    {"sid", "slug"}。對照不確定就回 None（寧可不動，不要把手機帶到別的對話）：
+    sid 自己就是那個對話最新的那段、沒記過它屬於哪個桌面對話、最新的有兩筆一樣新分不出來、新段的紀錄檔找不到。
+    同一個對話對到好幾筆登錄（換過帳號：舊帳號資料夾留著一份凍結的，舊的 cli id、不會再更新）時，
+    照 desktop._keep_newer 的精神取最近有動靜的那筆當目前那段。"""
+    reg = desktop_registry()
+    local = (reg.get(sid) or {}).get("local_id") or desktop_gens().get(sid)
+    if not local:
+        return None
+    cands = sorted(((e.get("last") or 0, cli) for cli, e in reg.items() if e.get("local_id") == local), reverse=True)
+    if not cands or (len(cands) > 1 and cands[0][0] == cands[1][0]):
+        return None
+    new = cands[0][1]
+    if new == sid or not _safe_name(new, r"[A-Za-z0-9-]+"):
+        return None
+    if (PROJECTS_DIR / slug / (new + ".jsonl")).exists():   # 同一個工作資料夾的最常見，先看
+        return {"sid": new, "slug": slug}
+    hit = next(PROJECTS_DIR.glob("*/" + new + ".jsonl"), None)
+    return {"sid": new, "slug": hit.parent.name} if hit else None
 
 
 def find_room_file(slug, sid):

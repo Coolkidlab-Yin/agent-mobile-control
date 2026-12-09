@@ -321,7 +321,7 @@ def test_stop_on_a_desktop_send_that_is_still_held_stops_tracking_without_interj
     已經在做的才是打斷。"""
     calls = []
 
-    async def fake_interrupt(run, text):
+    async def fake_interrupt(run, text, **kw):
         calls.append(text)
     monkeypatch.setattr(A, "peer_interrupt", fake_interrupt)
     from claude_chat.runs import Run
@@ -333,6 +333,164 @@ def test_stop_on_a_desktop_send_that_is_still_held_stops_tracking_without_interj
     run.peer_parked, run.proc = False, None
     assert client.post("/api/run/r-held/stop").json() == {"ok": True, "interrupted": True}
     assert len(calls) == 1 and run.proc is None
+
+
+# ---------- 電腦正忙時手機再送一句：預設排隊；打斷要明講。停止＝停止票 ----------
+
+def _tracked_peer_run(monkeypatch, sid="s-q", run_id="r-q"):
+    from claude_chat.runs import BY_SESSION, RUNS, Run
+    run = Run(run_id, "slug", sid, "C:/x")
+    run.peer = True
+    monkeypatch.setitem(RUNS, run.id, run)
+    monkeypatch.setitem(BY_SESSION, sid, run.id)
+    return run
+
+
+def test_send_while_a_desktop_run_is_tracked_queues_by_default_and_interrupts_only_when_asked(client, monkeypatch):
+    run = _tracked_peer_run(monkeypatch)
+    calls = []
+
+    async def fake_interrupt(run, text, priority="now", hint=True):
+        calls.append((text, priority, hint))
+        return "mid-%d" % len(calls)
+    monkeypatch.setattr(A, "peer_interrupt", fake_interrupt)
+    r = client.post("/api/send", json={"text": "第二句", "sid": "s-q", "slug": "slug"}).json()
+    assert r == {"run_id": "r-q", "peer": True, "queued": "mid-1"}
+    assert calls == [("第二句", "next", True)]
+    assert not [e for e in run.events if e["kind"] == "note"]       # 排隊不是打斷，不能說「已打斷」
+    r = client.post("/api/send", json={"text": "先做這個", "sid": "s-q", "slug": "slug", "interrupt": True}).json()
+    assert r == {"run_id": "r-q", "peer": True, "interrupted": True}
+    assert calls[-1] == ("先做這個", "now", True)
+    assert "打斷" in [e for e in run.events if e["kind"] == "note"][-1]["text"]
+
+    async def boom(run, text, priority="now", hint=True):
+        raise OSError("pipe closed")
+    monkeypatch.setattr(A, "peer_interrupt", boom)
+    r = client.post("/api/send", json={"text": "第三句", "sid": "s-q", "slug": "slug"})
+    assert r.status_code == 500 and "排隊" in r.json()["detail"]   # 送不進去要明講，不能當成已排隊
+    r = client.post("/api/send", json={"text": "第三句", "sid": "s-q", "slug": "slug", "interrupt": True})
+    assert r.status_code == 500 and "打斷" in r.json()["detail"]
+
+
+def test_first_send_to_a_desktop_that_is_busy_is_marked_queued_and_interrupt_is_passed_through(client, tmp_path, monkeypatch):
+    """手機沒有在追的對話（旁觀中），電腦那邊正在跑一輪：送出＝排在後面，手機要知道這句是排隊中；明講打斷才打斷。"""
+    from helpers import assistant, write_jsonl
+
+    from claude_chat import rooms as R
+    from claude_chat.runs import BY_SESSION
+    sid = "dddddddd-0000-0000-0000-000000000031"
+    monkeypatch.setattr(R, "PROJECTS_DIR", tmp_path)
+    write_jsonl(tmp_path / "slug" / (sid + ".jsonl"), [assistant("之前的")])
+    peer = {"pid": 1, "sock": "x", "token": "t", "name": "d", "cwd": str(tmp_path), "started": 5}
+    monkeypatch.setattr(A, "live_peer_for", lambda s: peer)
+    busy, started = {"v": True}, []
+    monkeypatch.setattr(A, "_busy", lambda s, p: busy["v"])
+
+    async def fake_run_peer(run, text, peer, path, fallback=None, priority="next"):
+        started.append((text, priority))
+    monkeypatch.setattr(A, "run_peer", fake_run_peer)
+
+    def send(**kw):
+        BY_SESSION.pop(sid, None)   # 假的 run_peer 不會自己收工
+        return client.post("/api/send", json=dict({"sid": sid, "slug": "slug"}, **kw)).json()
+    try:
+        r = send(text="排我")
+        assert r["peer"] is True and r["queued"] == "main"
+        for v in (False, None):      # mod 說沒在跑／沒有 mod 可問：就是一般的送出
+            busy["v"] = v
+            assert "queued" not in send(text="直接做")
+        busy["v"] = True
+        r = send(text="先做這個", interrupt=True)
+        assert r["peer"] is True and "queued" not in r
+        assert started == [("排我", "next"), ("直接做", "next"), ("直接做", "next"), ("先做這個", "now")]
+    finally:
+        BY_SESSION.pop(sid, None)
+        for rid in [k for k, v in A.RUNS.items() if v.sid == sid]:
+            A.RUNS.pop(rid, None)
+
+
+def _stop_fakes(monkeypatch, how):
+    box, said, tickets = {"how": how}, [], []
+
+    async def fake_stop_send(sid):
+        tickets.append(sid)
+        return box["how"]
+
+    async def fake_interrupt(run, text, priority="now", hint=True):
+        said.append((text, priority, hint))
+    monkeypatch.setattr(A, "stop_send", fake_stop_send)
+    monkeypatch.setattr(A, "peer_interrupt", fake_interrupt)
+    return box, said, tickets
+
+
+def test_stop_on_a_tracked_desktop_run_uses_the_stop_ticket_and_falls_back_only_when_no_mod_handled_it(client, monkeypatch):
+    run = _tracked_peer_run(monkeypatch)
+    box, said, tickets = _stop_fakes(monkeypatch, "aborted")
+    monkeypatch.setattr(A, "observed", lambda sid: {"turn_id": "t9", "executing": True})
+    # mod 中止了那一輪（等同按 Esc）：不再塞一句話；迴圈憑 stop_aborted（被中止那一輪的 id）收工
+    assert client.post("/api/run/r-q/stop").json() == {"ok": True, "stopped": True}
+    assert said == [] and run.stop_aborted == "t9" and tickets == ["s-q"] and run.proc is None
+    # mod 領了票卻沒回報：不知道停了沒。不能再塞一句話（兩條都做），也不能假裝停了
+    run.stop_aborted, box["how"] = None, "unsure"
+    r = client.post("/api/run/r-q/stop").json()
+    assert r["ok"] is False and "不確定" in r["error"] and said == [] and not run.stop_aborted and run.proc is None
+    # mod 說現在沒有回合在跑：沒有東西可停，只是不再追蹤
+    box["how"] = "idle"
+    assert client.post("/api/run/r-q/stop").json() == {"ok": True}
+    assert run.proc == "stop" and said == []
+    # 票沒有被處理（舊行程沒有新版 mod）：保底塞一句話，而且不附「不算本人授權」那段提示（停下來不需要授權）
+    run.proc, box["how"] = None, None
+    assert client.post("/api/run/r-q/stop").json() == {"ok": True, "interrupted": True}
+    assert said == [(A.PEER_STOP, "now", False)] and not run.stop_aborted and len(tickets) == 4
+
+
+def test_stop_while_the_send_is_still_held_never_opens_a_stop_ticket(client, monkeypatch):
+    run = _tracked_peer_run(monkeypatch)
+    run.peer_parked = True
+    box, said, tickets = _stop_fakes(monkeypatch, "aborted")
+    assert client.post("/api/run/r-q/stop").json() == {"ok": True}
+    assert run.proc == "stop" and tickets == [] and said == []
+
+
+def test_peer_stop_for_a_watched_conversation_uses_the_same_ticket_and_never_types_into_it(client, monkeypatch):
+    """旁觀模式（手機沒有在追自己送的句子）按停止：同一張停止票。沒有可用的 mod 就明講，不往別人的回合裡塞話。"""
+    box, said, tickets = _stop_fakes(monkeypatch, "aborted")
+    assert client.post("/api/peer-stop", json={"sid": "s-w"}).json() == {"ok": True, "stopped": True}
+    assert tickets == ["s-w"]
+    for how, word in (("idle", "沒有在跑"), ("unsure", "不確定"), (None, "Esc")):
+        box["how"] = how
+        r = client.post("/api/peer-stop", json={"sid": "s-w"}).json()
+        assert r["ok"] is False and word in r["error"], how
+    assert said == []
+    assert client.post("/api/peer-stop", json={"sid": " "}).status_code == 400
+    # 手機其實有在追這個對話的工作：走那個工作的停止，它才會跟著收工
+    run = _tracked_peer_run(monkeypatch, "s-w", "r-w")
+    box["how"] = "aborted"
+    assert client.post("/api/peer-stop", json={"sid": "s-w"}).json() == {"ok": True, "stopped": True}
+    assert run.stop_aborted
+
+
+def test_tail_says_when_the_watched_desktop_turn_can_be_stopped_from_the_phone(client, tmp_path, monkeypatch):
+    from helpers import assistant, write_jsonl
+
+    from claude_chat import rooms as R
+    sid = "dddddddd-0000-0000-0000-000000000032"
+    monkeypatch.setattr(R, "PROJECTS_DIR", tmp_path)
+    write_jsonl(tmp_path / "slug" / (sid + ".jsonl"), [assistant("做事中")])
+    tail = lambda: client.get("/api/tail/slug/" + sid).json()["can_stop"]   # noqa: E731
+    monkeypatch.setattr(A, "live_peer_for", lambda s: None)
+    assert tail() is False                                    # 沒有在電腦上開著
+    monkeypatch.setattr(A, "live_peer_for", lambda s: {"pid": 1, "started": 5})
+    busy, ready = {"v": True}, {"v": True}
+    monkeypatch.setattr(A, "_busy", lambda s, p: busy["v"])
+    monkeypatch.setattr(A, "ctl_ready", lambda p: ready["v"])
+    assert tail() is True                                     # 開著、mod 說正在跑、認得停止票
+    ready["v"] = False
+    assert tail() is False                                    # 舊行程的 mod 不認停止票：不顯示一顆按了沒用的鍵
+    ready["v"] = True
+    for v in (False, None):
+        busy["v"] = v
+        assert tail() is False
 
 
 def test_perm_poll_reconciles_off_the_event_loop(client, monkeypatch):

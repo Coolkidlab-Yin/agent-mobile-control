@@ -141,9 +141,57 @@ const MODEL_SHORT = Object.fromEntries(MODEL_LIST.map((m) => [m.key, m.short]));
 })();
 const EFFORT_SHORT = { default: "", max: "最深", high: "多想", medium: "中", low: "快" };
 
+/* ---------- 電腦那邊現況（/api/history、/api/tail 的 desk） ----------
+   權限模式只顯示、不給從手機換（刻意不做：權限完全不碰）。認不得的模式不顯示，不把英文代號丟給本人看。 */
+const DESK_MODE = { bypassPermissions: "略過權限", acceptEdits: "接受編輯", default: "每次都問", plan: "計畫模式", auto: "自動模式", dontAsk: "不問就擋" };
+const DESK_EFFORT = { low: "少想", medium: "中等", high: "多想", xhigh: "深想", max: "最深" };   // 都兩個字：390 寬的膠囊放不下三個字的
+const peerRecKey = (kind, sid) => "cc-peer-" + kind + ":" + sid;
+// 電腦開著時，這個對話現在用的模型（MODEL_LIST 的 key）／思考力度；電腦沒開或不知道回 null。
+// 實際值取自紀錄檔最後一筆回覆，手機剛換過、電腦那邊還沒回下一句時紀錄檔還是舊的：
+// 這時先信手機換成的（記的是「換的當下看到的最後一筆回覆時間」，之後出現更新的回覆就改信紀錄檔，不靠兩邊時鐘對得上）。
+// 電腦已經回過更新的一句、但用的模型手機選單認不得：回 null，讓按鈕顯示電腦實際的名稱，不亮以前從手機換的那個
+function deskPick(kind) {
+  const d = current && current._desk;
+  if (!d || !d.live || !current.sid) return null;
+  const actual = (kind === "model" ? d.model_key : d.effort) || null;
+  let rec = null;
+  try { rec = JSON.parse(localStorage.getItem(peerRecKey(kind, current.sid)) || "null"); } catch (e) { rec = null; }
+  if (rec && rec.started === d.started && rec.seen !== undefined && rec.seen >= (d.at || 0)) return rec.v;
+  return actual;
+}
+
 function updateRoomBtn() {
+  const d = current && current._desk;
+  if (d && d.live) {   // 電腦開著：按鈕顯示電腦那邊實際用的模型（思考力度在標題下那排，按鈕窄、兩個都放會被切掉）
+    const m = deskPick("model");
+    $("#btn-room").textContent = m ? MODEL_SHORT[m] || m : d.model_name || "電腦設定";
+    return;
+  }
   const m = effModel(), e = effEffort();
   let label = MODEL_SHORT[m] || m;
   if (e !== "default") label += "·" + (EFFORT_SHORT[e] || e);
   $("#btn-room").textContent = label;
+}
+
+function setDesk(d) {
+  if (current) current._desk = d || null;
+  const el = $("#chat-desk");
+  const parts = [];
+  if (d && d.live) {
+    // 模型在右上角按鈕上：膠囊很窄（iPhone 上約 7 個中文字寬），這排再放模型名，權限模式與「桌機開著」就被切掉了
+    const e = deskPick("effort");
+    if (DESK_EFFORT[e]) parts.push(DESK_EFFORT[e]);
+    if (DESK_MODE[d.mode]) parts.push(DESK_MODE[d.mode]);
+  } else if (d && d.desktop) {   // 講這個對話：伺服器就跑在那台電腦上，電腦本身一定開著。從沒上過電腦的房間不顯示
+    parts.push("電腦上沒開著");
+  }
+  el.textContent = parts.join("·");
+  // 「桌機開著」只留一個亮點：360～390 寬配最長的模型名、思考力度與權限模式，四個字放不下（會被切成「桌機…」）
+  const live = !!(d && d.live);
+  if (live) el.insertAdjacentHTML("afterbegin", '<i class="live-dot"></i>');
+  el.title = live ? "電腦上開著" : "";
+  if (live) el.setAttribute("aria-label", ["電腦上開著", ...parts].join("·"));
+  else el.removeAttribute("aria-label");
+  el.classList.toggle("hidden", !live && !parts.length);
+  updateRoomBtn();
 }

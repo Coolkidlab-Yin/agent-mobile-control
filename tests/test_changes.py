@@ -137,8 +137,8 @@ def test_test_regex_matches_runners_but_not_lookalikes():
     yes = ["pytest -q", "cd x && python -m pytest tests", "npm test", "npm run test -- --watch", "npx vitest run",
            "go test ./...", "cargo test", "cmd //c check.cmd ui", "node --test",
            # 真實紀錄裡長這樣：絕對路徑的 python、包裝、變數、括號、第二行才是測試
-           "cd /c/dev/claude-chat && C:/dev/claude-chat/.venv/Scripts/python.exe -m pytest tests -q",
-           "cmd //c C:/dev/claude-chat/check.cmd ui 2>&1 | tail -8",
+           "cd /c/work/proj && C:/work/proj/.venv/Scripts/python.exe -m pytest tests -q",
+           "cmd //c C:/work/proj/check.cmd ui 2>&1 | tail -8",
            "PY=C:/x/.venv/Scripts/python.exe; $PY -m pytest tests/test_a.py -q",
            "FOO=1 pytest -q", "(cd x && npm test)", "echo start\npytest -q\necho done"]
     # 字串、路徑、套件名裡出現的執行器名字不算：grep 一下不等於跑過測試

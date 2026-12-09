@@ -27,6 +27,14 @@ def test_permission_card_summarises_the_command():
     assert cls(pending=[{"tool": "Edit", "waiter_gone": False}]) == ("todo", "等你授權", "perm", "Edit")
 
 
+def test_any_tool_card_shows_waiting_for_permission_with_plain_label():
+    """不分工具都算「等你授權」；沒有一行重點可摘（核准計畫）就用白話工具名，不露 ExitPlanMode。"""
+    plan = {"tool": "ExitPlanMode", "label": "核准計畫", "detail": "", "waiter_gone": False}
+    assert cls(pending=[plan]) == ("todo", "等你授權", "perm", "核准計畫")
+    edit = {"tool": "Edit", "label": "修改檔案", "detail": "C:/a.py", "waiter_gone": False}
+    assert cls(pending=[edit]) == ("todo", "等你授權", "perm", "C:/a.py")
+
+
 def test_cards_whose_waiter_is_gone_do_not_count():
     ask = {"tool": "AskUserQuestion", "waiter_gone": True, "questions": [{"question": "?"}]}
     assert cls(pending=[ask]) == ("done", "", "none", "")

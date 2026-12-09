@@ -5,10 +5,15 @@ import ctypes
 
 def _pid_alive(pid):
     try:
-        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))
         if h:
-            ctypes.windll.kernel32.CloseHandle(h)
-            return True
+            # 行程結束後，只要還有人握著它的 handle（啟動它的父行程通常就握著），OpenProcess 照樣成功：要看結束碼。
+            # 259＝還在跑（STILL_ACTIVE）；問不到結束碼就照舊當它活著
+            code = ctypes.c_ulong()
+            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+            k.CloseHandle(h)
+            return not ok or code.value == 259
     except Exception:
         pass
     return False

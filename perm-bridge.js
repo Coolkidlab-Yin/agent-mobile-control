@@ -163,7 +163,11 @@ async function permissionRequest(payload) {
           if (free) for (const q of input.questions || []) if (!answers[q.question]) answers[q.question] = free;
           decision = { behavior: "allow", updatedInput: Object.assign({}, input, { answers }) };
         } else {
-          decision = { behavior: "deny", message: "使用者在手機上跳過了這個問題，請你自行判斷後繼續，不要再問同一題。" };
+          // 與 mods/perm/hooks/register.ts 的 SKIP_MESSAGE 同一句：跳過＝沒回答也沒同意
+          decision = {
+            behavior: "deny",
+            message: "使用者跳過了這題，等於沒有回答、也沒有同意。需要本人同意的動作不要做，說明停在哪裡；不需要同意的部分自行判斷繼續，不要重問同一題。",
+          };
         }
       } else {
         decision =

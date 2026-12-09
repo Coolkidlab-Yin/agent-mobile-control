@@ -10,7 +10,17 @@ import type { EngineInterface, PermissionRequestDecision, Register } from 'claud
 // 鏈的順序是 [managed 設定 hook, ...mods, 其他設定 hook]：這裡接手就不呼叫 next，perm-bridge.js 不會再開第二張卡；
 // 這個 hook 出錯（丟例外、超出預算）時引擎改跑底下的 perm-bridge.js，等於自動退回舊做法。
 // 伺服器起的手機 -p 對話（環境有 CLAUDE_CHAT_RUN_ID）不歸這裡：那條由 --settings 的 PreToolUse 處理。
-const TOOLS = new Set(['Bash', 'AskUserQuestion'])   // 與 settings.json 原本的 matcher 相同
+//
+// 有人操作的對話（桌面 App、互動式終端機）不分工具都開卡：這個事件只在確認框真的要跳時才來，電腦跳了什麼手機就該收到什麼。
+// 以前只接 Bash／選擇題（照 settings.json 的 matcher），Edit、Write、WebFetch、外掛工具、核准計畫…只跳在電腦上，
+// 手機只看到工具一直轉圈。settings.json 那條 perm-bridge.js 的 matcher 不動：它只是這裡出錯時的備援。
+// 沒人看著的 claude -p（排程、腳本）維持舊範圍：它們沒有框可按，以前其他工具當場被拒、工作繼續跑完；
+// 改成也開卡的話會停在半路等手機（最長一天）。分辨靠 CLAUDE_CODE_ENTRYPOINT（CLI 2.1.335 的行為）：
+// 桌面 App 啟動時帶 claude-desktop；互動式終端機 CLI 自己填 cli；-p 沒帶時 CLI 填 sdk-cli（帶 cli 也改成 sdk-cli）。
+// 桌面對話的 Bash 裡再起的 claude -p 會繼承 claude-desktop，所以 claude-desktop 還要沒有 CLAUDE_CODE_CHILD_SESSION
+// （CLI 給它起的子行程才有；CLI 自己判斷「有沒有人顧」也是這樣看）。其他值、拿不到 → 當沒人看著（保守那邊）。
+const ALWAYS = new Set(['Bash', 'AskUserQuestion'])   // 沒人看著時也接的（與 settings.json 原本的 matcher 相同）
+// 只回允許／拒絕，不帶 updatedPermissions（「之後都允許」會擴大權限，沒人要）。
 // 伺服器那邊每輪長輪詢約 20 秒。perm-bridge.js 被設定檔 hook 的 600 秒逾時卡在 9.5 分鐘，
 // 手機離開十分鐘卡片就沒了；mod 等 $.http.fetch 不算預算，等多久都行。
 // 桌面的確認框沒有時限，這裡也不該有：原本等 55 分鐘，使用者離開超過一小時回來，桌面還在問、手機的卡早被收掉。
@@ -37,12 +47,17 @@ async function call($: EngineInterface, base: string, path: string, body?: Json)
   }
 }
 
+// 選擇題按「跳過」時告訴模型的話；perm-bridge.js 有同一句，兩邊要一致
+export const SKIP_MESSAGE =
+  '使用者跳過了這題，等於沒有回答、也沒有同意。需要本人同意的動作不要做，說明停在哪裡；不需要同意的部分自行判斷繼續，不要重問同一題。'
+
 /** 伺服器的答案 → 確認框的決定（與 perm-bridge.js 的 permissionRequest 同一套文字）。 */
 export function toDecision(tool: string, input: Json, d: Json): PermissionRequestDecision {
   if (tool === 'AskUserQuestion') {
     // 桌面 app 回答選擇題的方式是在確認框裡把 answers 回填進工具輸入；手機答案走同一條
     if (d.decision !== 'allow') {
-      return { behavior: 'deny', message: '使用者在手機上跳過了這個問題，請你自行判斷後繼續，不要再問同一題。' }
+      // 跳過＝沒回答也沒同意：以前只說「自行判斷後繼續」，模型會把需要同意的動作也當成可以做
+      return { behavior: 'deny', message: SKIP_MESSAGE }
     }
     const answers: Record<string, string> = { ...((d.answers as Record<string, string>) || {}) }
     const free = String(d.free_text || '').trim()
@@ -50,14 +65,22 @@ export function toDecision(tool: string, input: Json, d: Json): PermissionReques
     if (free) for (const q of qs) if (q.question && !answers[q.question]) answers[q.question] = free
     return { behavior: 'allow', updatedInput: { ...input, answers } }
   }
-  return d.decision === 'allow'
-    ? { behavior: 'allow' }
-    : { behavior: 'deny', message: '使用者在手機上拒絕了這個動作。不要重試同一個動作；換個做法或說明原因後停下來。' }
+  // 核准計畫要把原本的輸入帶回去：CLI 對「確認框本身就是作答介面」的工具，hook 光回 allow 不算數，
+  // 桌面的框會一直掛著、手機卻顯示已核准（獨立行程實測；帶 updatedInput 後才收框、模式切出 plan）。
+  // 一般工具不帶：Write 實測光 allow 就生效，帶了反而會讓 CLI 再檢查一次輸入
+  if (d.decision === 'allow') return tool === 'ExitPlanMode' ? { behavior: 'allow', updatedInput: input } : { behavior: 'allow' }
+  if (tool === 'ExitPlanMode') {
+    return { behavior: 'deny', message: '使用者在手機上沒有核准這份計畫。先不要開始照計畫動手；說明計畫重點後停下來，等本人說要改哪裡。' }
+  }
+  return { behavior: 'deny', message: '使用者在手機上拒絕了這個動作。不要重試同一個動作；換個做法或說明原因後停下來。' }
 }
 
 export const register: Register = (on) => {
   on('classic.PermissionRequest', async ($, e, next) => {
-    if (!TOOLS.has(e.tool_name) || (await $.env.get('CLAUDE_CHAT_RUN_ID'))) return next(e)
+    if (await $.env.get('CLAUDE_CHAT_RUN_ID')) return next(e)
+    const entry = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+    const attended = entry === 'cli' || (entry === 'claude-desktop' && !(await $.env.get('CLAUDE_CODE_CHILD_SESSION')))
+    if (!attended && !ALWAYS.has(e.tool_name)) return next(e)
     const base = 'http://127.0.0.1:' + ((await $.env.get('CLAUDE_CHAT_PORT')) || '8899')
     const input = (e.tool_input && typeof e.tool_input === 'object' ? e.tool_input : {}) as Json
 
@@ -66,6 +89,7 @@ export const register: Register = (on) => {
       const d = await call($, base, '/api/perm', {
         session_id: e.session_id, cwd: e.cwd, tool_name: e.tool_name, tool_input: input,
         reason: '', event: 'PermissionRequest', source: 'mod',   // source：分得出是 mod 還是 perm-bridge.js 開的卡
+        attended,   // 卡片上「桌面也跳了同一個框」只在有人操作的對話才屬實
       })
       permId = d?.perm_id as string | undefined
     } catch {

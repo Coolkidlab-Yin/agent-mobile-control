@@ -41,6 +41,89 @@ def _is_meta_user(rec, text):
     return t.startswith(META_PREFIXES) or t.startswith("This session is being continued")
 
 
+# 手機直送進桌面對話的那句，CLI 記成 isMeta 的紀錄、origin={kind:peer, name:phone, …}。
+# 不認得它，回合一結束、畫面重載，本人從手機打的話就消失了。下面兩段字樣要跟 peer.py 送出去的一致（測試會對）。
+# 紀錄有三種長相（獨立行程的真紀錄）：
+#   1. user 紀錄，origin.body＝那一句：直送、或排隊的句子等那一輪結束後另開一輪；
+#   2. user 紀錄，origin.members[].body＝好幾句：兩句以上一起被排進下一輪，引擎併成一筆（origin 沒有 body）；
+#   3. attachment 紀錄，attachment.type=queued_command、origin 在 attachment 底下：排隊的句子在兩個工具之間被吸進同一輪。
+PHONE_HINT_HEAD = "（這句是使用者本人在手機介面打的字"   # peer.PEER_HINT 的開頭：後半段改過幾次，開頭沒變
+PHONE_STOP_HEAD = "使用者從手機按了停止"                 # peer.PEER_STOP 的開頭：停止票沒人處理時保底塞的那句（不附提示）
+_TICKET_ONLY = re.compile(r'\s*<cc-control id="[0-9a-f]{32}"/>\s*')   # 票號（換模型／力度、停止），對本人沒意義
+
+
+def _phone_bodies(rec):
+    """本人從手機送的正文（去掉伺服器附加的提示尾巴），一筆紀錄可能有好幾句；不是手機送的回 None。"""
+    if rec.get("type") == "attachment":
+        att = rec.get("attachment")
+        o = att.get("origin") if isinstance(att, dict) and att.get("type") == "queued_command" else None
+    else:
+        o = rec.get("origin")
+    if not isinstance(o, dict) or o.get("kind") != "peer" or o.get("name") != "phone":
+        return None
+    # shortcut: 只照名字認。本伺服器的 pipe 位址每次啟動都隨機，舊紀錄沒辦法對回是不是本伺服器送的；
+    # verifiedLocal 是新版 CLI 才寫的欄位（舊紀錄沒有），只擋它明說 False 的。上限：別的本機對話自己取名 phone，
+    # 它送的話會畫成本人的泡泡（只影響顯示，不影響授權）。要升級就把每次啟動的 pipe 位址存起來，比對 origin.from。
+    if o.get("verifiedLocal") is False:
+        return None
+    ms = o.get("members")
+    bodies = [m.get("body") for m in ms if isinstance(m, dict)] if isinstance(ms, list) else [o.get("body")]
+    bodies = [b for b in bodies if isinstance(b, str)]
+    if not bodies:
+        return None
+    return [b[:i] if (i := b.rfind("\n\n" + PHONE_HINT_HEAD)) >= 0 else b for b in bodies]
+
+
+# 桌面 App 會在本人的話前面塞系統提示區塊（連動對話的狀態、分支說明…，一段或好幾段）：只切開頭連續的那幾段
+_LEAD_REMINDERS = re.compile(r"(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
+
+
+def _cut_lead_reminders(text):
+    m = _LEAD_REMINDERS.match(text)
+    return text[m.end():] if m else text
+
+
+def _desk_queued_text(rec):
+    """本人在電腦上、對話正忙時自己打的話：在兩個工具之間被吸進同一輪，CLI 不寫 user 紀錄，而是一筆 queued_command 附件
+    （origin 只有 kind=human、commandMode=prompt；真紀錄裡之後不會再寫一筆 user 紀錄）。
+    prompt 是字串或內容區塊：貼上的圖片照一般使用者紀錄的慣例不顯示。回本人打的字；不是這種紀錄回空字串——
+    指令型（commandMode 不是 prompt）與系統塞的通知（origin 不是 human，例如 task-notification）都不是本人說的話。"""
+    att = rec.get("attachment") if rec.get("type") == "attachment" else None
+    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("commandMode") != "prompt":
+        return ""
+    o = att.get("origin")
+    if not isinstance(o, dict) or o.get("kind") != "human":
+        return ""
+    return _cut_lead_reminders(_text_of(att.get("prompt"))).strip()
+
+
+def user_views(rec, text):
+    """一筆紀錄（user，或排隊句被吸進同一輪時的 attachment）在手機上怎麼顯示：[{"kind": "text"|"note", "text"}, …]，
+    不顯示就是空的。歷史、尾讀、清單預覽與標題、搜尋都走這裡，判斷只有一份。"""
+    bodies = _phone_bodies(rec)
+    if bodies is None:
+        if rec.get("type") == "attachment":
+            text = _desk_queued_text(rec)   # 附件沒有 message：本人在電腦上打的排隊句才有字，其餘是空的（不顯示）
+        elif isinstance(rec.get("origin"), dict) and rec["origin"].get("kind") == "human":
+            # 引擎標明是本人打的：App 塞在前面的系統提示區塊切掉再判斷，不然整句被當成系統雜訊藏起來。沒標是誰送的照舊
+            text = _cut_lead_reminders(text)
+        return [] if _is_meta_user(rec, text) else [{"kind": "text", "text": text}]
+    out = []
+    for body in bodies:
+        if not body.strip() or _TICKET_ONLY.fullmatch(body):
+            continue
+        if body.lstrip().startswith(PHONE_STOP_HEAD):
+            out.append({"kind": "note", "text": "手機按了停止"})   # 不是本人打的字，畫成一行小字
+        else:
+            out.append({"kind": "text", "text": body.strip()})
+    return out
+
+
+def user_view(rec, text):
+    """只要一句的地方（清單預覽與標題）：取第一句。"""
+    return next(iter(user_views(rec, text)), None)
+
+
 def _fmt_tokens(n):
     try:
         n = int(n)
@@ -161,9 +244,9 @@ def _head_info(path):
             if isinstance(c, str) and c.strip():
                 first_q = _clean_title(c)
         if not first_user and rec.get("type") == "user":
-            t = _text_of((rec.get("message") or {}).get("content"))
-            if t and not _is_meta_user(rec, t):
-                first_user = _clean_title(t)
+            v = user_view(rec, _text_of((rec.get("message") or {}).get("content")))
+            if v and v["kind"] == "text":
+                first_user = _clean_title(v["text"])
         if info["cwd"] and info["entry"] and info["custom_title"] and info["compacted"] and info["first_ts"]:
             break
     info["title"] = info["custom_title"] or first_q or first_user
@@ -193,10 +276,10 @@ def _tail_info(path):
                 info["role"] = "ai"
                 info["tail"] = t.strip()[-400:]
                 break
-        elif rt == "user":
-            t = _text_of((rec.get("message") or {}).get("content"))
-            if t.strip() and not _is_meta_user(rec, t):
-                info["preview"] = "你：" + _clean_title(t)
+        elif rt in ("user", "attachment"):   # attachment：忙碌時送的句子被吸進同一輪（手機排隊的、本人在電腦上打的）
+            v = user_view(rec, _text_of((rec.get("message") or {}).get("content")))
+            if v and v["kind"] == "text":
+                info["preview"] = "你：" + _clean_title(v["text"])
                 info["role"] = "user"
                 break
     return info

@@ -21,7 +21,7 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/style.css?v=m27">
+<link rel="stylesheet" href="/static/style.css?v=m32">
 </head>
 <body>
 
@@ -76,6 +76,7 @@
     <div class="cap">
       <div id="chat-title" class="cap-title">—</div>
       <div id="chat-sub" class="cap-sub">—</div>
+      <div id="chat-desk" class="cap-desk hidden"></div>
     </div>
     <button id="btn-chat-desktop" class="orb hidden" data-icon="monitor" title="在桌面 App 開啟" aria-label="在桌面 App 開啟"></button>
     <button id="btn-room" class="model-btn">預設</button>
@@ -90,13 +91,19 @@
   <div id="messages" class="messages"></div>
   <div id="jump-bottom" class="jump-bottom hidden" data-icon="down" role="button" aria-label="回到最新"></div>
   <div id="attach-strip" class="attach-strip hidden"></div>
+  <!-- 輸入列上方那一排：停止在最左，打斷接在它右邊（電腦那邊正忙、輸入框有字時才出現；送出鍵是「排在後面」，
+       要它放下手上的事先處理這句才按這顆）。兩顆都不放進輸入列：送出鍵在任何狀態下都固定在原位，不會被擠走。
+       右邊留空：「回到最新」那顆圓鈕貼在這一排上方靠右，停止鍵冒出來時不能落在它原本的位置 -->
+  <div class="act-row">
+    <button id="btn-stop" class="send-btn stop hidden">■</button>
+    <button id="btn-interrupt" class="interrupt-chip hidden">打斷，先處理這句</button>
+  </div>
   <div class="composer">
     <button id="btn-attach" class="attach-btn" title="傳圖片或文件" aria-label="傳圖片或文件" data-icon="plus"></button>
     <input id="file-input" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json" multiple class="hidden">
     <button id="btn-mic" class="attach-btn mic" title="語音輸入" aria-label="語音輸入" data-icon="mic"></button>
     <textarea id="input" rows="1" placeholder="輸入訊息…" enterkeyhint="enter"></textarea>
     <button id="btn-send" class="send-btn" aria-label="送出" data-icon="up"></button>
-    <button id="btn-stop" class="send-btn stop hidden">■</button>
   </div>
 </div>
 
@@ -262,6 +269,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=m32"></script>
+<script src="/static/app.js?v=m37"></script>
 </body>
 </html>

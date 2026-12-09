@@ -99,3 +99,19 @@ def _tmp_store(tmp_path_factory):
     # 放在獨立目錄，不放 tmp_path：有些測試會列舉自己的 tmp_path，不該看到資料庫檔
     from claude_chat import store
     store.init(tmp_path_factory.mktemp("store") / "state.sqlite")
+
+
+@pytest.fixture(autouse=True)
+def _runs_do_not_leak(request):
+    # 用假的執行器起的工作不會自己收工，留在登記表裡會佔掉「同時最多幾個工作」的名額：
+    # 測試檔變多之後，別的檔留下的幾個加上自己起的幾個就滿了，/api/send 被擋（跑的順序一換就紅）。每個測試收掉自己起的。
+    if request.path.name == "test_ui.py":   # 整個模組共用一台真伺服器，它的工作自己管
+        yield
+        return
+    from claude_chat.runs import BY_SESSION, RUNS
+    before = set(RUNS)
+    yield
+    for rid in set(RUNS) - before:
+        run = RUNS.pop(rid)
+        if BY_SESSION.get(run.sid) == rid:
+            BY_SESSION.pop(run.sid, None)

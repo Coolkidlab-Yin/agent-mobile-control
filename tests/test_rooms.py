@@ -155,3 +155,25 @@ def test_room_flags_ignore_cards_whose_hook_is_gone(sandbox, monkeypatch):
         assert rooms[SID_A]["perm"] is True and rooms[SID_B]["perm"] is False
     finally:
         P.PERMS.clear()
+
+
+def test_frozen_registry_entry_of_the_same_desktop_conversation_folds_into_the_newest_one(sandbox, monkeypatch):
+    """換過帳號：舊帳號資料夾留著同一個桌面對話的一筆凍結登錄（舊的 cli id）。它在清單上不能自己一間——
+    點進去會一律被帶到最新那段（rooms.moved_to），等於打不開。跟 moved_to 同一條規則：最近有動靜的那筆當代表，
+    其餘併進它；兩筆一樣新分不出來時（moved_to 也不動）維持各一間。"""
+    mk_room(sandbox, "C--work-p1", SID_A, "claude-desktop", "凍結在舊帳號的那段")
+    mk_room(sandbox, "C--work-p1", SID_B, "claude-desktop", "現在這段")
+    base = {"local_id": "local_a", "title": "同一個對話", "archived": False, "cwd": "C:/work/C--work-p1", "renamed": True}
+    reg = {SID_A: dict(base, last=100), SID_B: dict(base, last=200)}
+    monkeypatch.setattr(R, "desktop_registry", lambda: reg)
+    monkeypatch.setattr(R, "desktop_gens", lambda: {SID_A: "local_a", SID_B: "local_a"})
+    rooms = R.scan_rooms()
+    assert [r["sid"] for r in rooms] == [SID_B] and set(rooms[0]["gen_sids"]) == {SID_A, SID_B}
+    assert R.moved_to("C--work-p1", SID_A) == {"sid": SID_B, "slug": "C--work-p1"}
+    reg[SID_A] = dict(base, last=300)   # 換成另一筆比較新：代表跟著換（不是看誰排在後面）
+    R._room_cache.clear()
+    assert [r["sid"] for r in R.scan_rooms()] == [SID_A]
+    reg[SID_A] = dict(base, last=200)   # 一樣新：分不出來，各一間
+    R._room_cache.clear()
+    assert {r["sid"] for r in R.scan_rooms()} == {SID_A, SID_B}
+    assert R.moved_to("C--work-p1", SID_A) is None

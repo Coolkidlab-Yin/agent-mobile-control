@@ -251,6 +251,14 @@ body.swiping:has(#screen-chat:not(.hidden-right)) #screen-list {
 /* 工作中只留狀態字：膠囊窄，「誰在工作、能不能插話」比專案名重要 */
 .cap-sub:has(.working) { font-size: 0; }
 .cap-sub:has(.working) .working { font-size: 12px; }
+/* 電腦那邊現況（模型 · 思考力度 · 權限模式 · 桌機開著沒）：只是顯示。多這一行膠囊不能長高，
+   不然會壓到底下固定位置的上下文膠囊——收緊行高與上下內距，三行剛好擠進原本的 52px */
+.cap-desk { max-width: 100%; font-size: 10.5px; letter-spacing: 0; line-height: 1.2; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cap:has(.cap-desk:not(.hidden)) { padding: 2px 10px; }
+/* 「桌機開著」縮成一個亮點（字放不下：390 寬、桌面 App 鈕也在時只剩約 7 個字寬）；讀螢幕的人聽得到 aria-label */
+.cap-desk .live-dot { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; vertical-align: 1px;
+  background: var(--teal); box-shadow: 0 0 5px var(--teal); }
+.cap:has(.cap-desk:not(.hidden)) :is(.cap-title, .cap-sub) { line-height: 1.2; }
 .conn-dot {
   display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: 2px;
   background: var(--teal); box-shadow: 0 0 6px var(--teal);
@@ -536,6 +544,9 @@ html[data-theme="light"] :is(.hc-icon, .avatar):not([class*="eng-"]) {
 /* 送不出去的那句：變淡、時間後面標「沒送出」（字已放回輸入框，再按一次送出） */
 .msg.user.failed .bubble { opacity: .5; }
 .msg.user.failed .msg-time { color: var(--bad); }
+/* 排隊中的那句（電腦那邊正忙，還沒輪到）：變淡、時間後面灰字寫明；落地後變回正常泡泡 */
+.msg.user.queued .bubble { opacity: .55; }
+.msg.user.queued .msg-time { color: var(--sub); }
 /* markdown 內容 */
 .bubble p { margin: 0 0 8px; }
 .bubble p:last-child { margin-bottom: 0; }
@@ -662,8 +673,11 @@ html[data-theme="light"] :is(.hc-icon, .avatar):not([class*="eng-"]) {
   font-size: 13.5px; line-height: 1.5; color: var(--bad);
   background: color-mix(in srgb, var(--bad) 10%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent);
 }
+.perm-sections { width: 100%; }
+.perm-label { margin: 10px 4px 0; font-size: 13px; font-weight: 700; color: var(--sub); }
+/* 改了什麼、計畫全文可能很長：框內捲動，不截字（手機一屏的四成，按鈕還看得到） */
 .perm-preview {
-  width: 100%; max-height: 160px; margin: 8px 0 4px; padding: 10px 12px; overflow: auto; border-radius: 14px;
+  width: 100%; max-height: 40vh; margin: 8px 0 4px; padding: 10px 12px; overflow: auto; border-radius: 14px;
   white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; background: var(--pre);
 }
 #inbox-body .ask-card { max-width: 100%; }
@@ -680,6 +694,18 @@ html[data-theme="light"] :is(.hc-icon, .avatar):not([class*="eng-"]) {
   border-radius: 50%; display: grid; place-items: center; color: var(--ink); cursor: pointer;
 }
 .jump-bottom .ic { width: 20px; height: 20px; }
+
+/* 輸入列上方那一排：停止鍵在最左、「打斷，先處理這句」接在它右邊。兩顆都收起時這一排沒有高度。
+   停止鍵不放進輸入列：放進去會把送出鍵擠到旁邊，手指落在原本送出鍵的位置就變成按到停止。
+   也不放右邊：那裡正上方是「回到最新」圓鈕，這一排長出來時停止鍵會落在圓鈕原本的位置 */
+.act-row { position: relative; z-index: 4; flex: none; display: flex; align-items: flex-end; }
+.act-row .stop { order: 0; margin: 0 0 12px 16px; }   /* order：.send-btn 在輸入列裡排最後（order 3），在這一排要排最前 */
+/* 「打斷，先處理這句」：輸入列上方、停止鍵右邊的小膠囊。送出鍵在右下角，隔得開，不會誤觸 */
+.interrupt-chip {
+  position: relative; z-index: 4; flex: none; align-self: flex-start; min-height: 38px; margin: 0 16px 12px 10px; padding: 0 16px;
+  border-radius: 19px; font-size: 14px; font-weight: 600; color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 14%, var(--sheet)); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+}
 
 /* 附件縮圖列 */
 .attach-strip {
@@ -737,6 +763,11 @@ html[data-theme="light"] :is(.hc-icon, .avatar):not([class*="eng-"]) {
   width: auto; min-width: 46px; padding: 0 14px; border-radius: 23px; font-size: 14px; font-weight: 700;
   color: var(--bad); background: color-mix(in srgb, var(--bad) 20%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); box-shadow: none;
 }
+
+/* 排隊的句子沒送成、泡泡已經在好幾屏上面時，最底下那一行（點了捲回那顆泡泡） */
+.local-ptr { align-self: center; max-width: 92%; margin: 2px auto; padding: 4px 12px; border-radius: 12px; cursor: pointer;
+  font-size: 12.5px; color: var(--sub); text-align: center; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.local-ptr.err { color: var(--bad); }
 
 /* ---------- 彈出面板：離螢幕邊緣有間距、四角大圓角、背景模糊 ---------- */
 .sheet-mask {

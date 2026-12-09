@@ -55,12 +55,15 @@ from .config import (
     log,
     save_keys,
 )
-from .desktop import desktop_app_available, desktop_open, desktop_registry
-from .history import _room_busy, api_history, codex_history, load_history, tail_items
-from .jsonl import _clean_title, _head_info, _tool_detail
+from .desktop import desktop_app_available, desktop_gens, desktop_open, desktop_registry
+from .history import _room_busy, api_history, codex_history, desk_meta, load_history, tail_items
+from .jsonl import _clean_title, _head_info, _iso_epoch
 from .peer import (
+    CTL_OLD,
     OBS_KINDS,
+    PEER_STOP,
     CtlError,
+    _busy,
     _peer,
     _peer_register,
     _peer_touch_loop,
@@ -70,26 +73,42 @@ from .peer import (
     ctl_ready,
     ctl_result,
     ctl_send,
+    desk_activity,
     live_peer_for,
     observe,
     observed,
     observed_all,
+    observed_live,
     peer_interrupt,
     run_peer,
+    stop_send,
 )
 from .perm import (
     PERMS,
     WAITER_GONE_S,
     _perm_card,
     _perm_key,
+    answered_uses,
     open_perms,
     pending_perms,
+    perm_view,
     persist_perm,
     refresh_desktop_answer,
     restore_perms,
     waiter_gone,
 )
-from .rooms import _codex_info, _room_cache, _safe_name, find_room_file, load_overlay, save_overlay, save_title, scan_rooms
+from .perm import _scrub as perm_scrub
+from .rooms import (
+    _codex_info,
+    _room_cache,
+    _safe_name,
+    find_room_file,
+    load_overlay,
+    moved_to,
+    save_overlay,
+    save_title,
+    scan_rooms,
+)
 from .runner import auth_warning, run_api, run_claude, run_codex
 from .runs import BY_SESSION, RUNS, Run, _emit, register, restore_from_store
 from .search import search_rooms
@@ -304,6 +323,7 @@ class SendBody(BaseModel):
     engine: str | None = None
     client_msg_id: str = ""   # 手機每次送出前產生；重送沿用同一個 → 伺服器不會跑第二次
     name: str = ""            # 開新對話時的名稱（一鍵交接沿用舊對話的名字）；接著聊既有對話時不用
+    interrupt: bool = False   # 電腦那邊正忙時：False＝排在後面（跟在電腦上打字一樣）；True＝打斷它，先處理這句
 
 
 @app.get("/api/health")
@@ -487,7 +507,7 @@ def home(all: int = 0):
 
 def _home_build(show_all):
     cards = pending_cards()
-    out = H.build(scan_rooms(show_all=show_all), cards, store.last_run_for, observed,
+    out = H.build(scan_rooms(show_all=show_all), cards, store.last_run_for, observed_live,
                   changes_for=_changes_summary, ack_for=store.ack_for)
     out["pending_perms"] = [c for c in cards if c.get("sid") and not c["waiter_gone"]]
     out["synced"] = time.time()
@@ -569,6 +589,53 @@ def set_key(eid: str, body: KeyBody):
             "model": cur.get("model") or ENGINES[eid]["model"]}
 
 
+def _desk_state(sid, f):
+    """電腦那邊現況（手機房間標題下那排小字、換模型面板亮哪個）：
+    模型與思考力度取紀錄檔最後一筆模型回覆；權限模式依序取 mod 現讀的（同一個行程）→ 紀錄檔最近一筆使用者紀錄 →
+    桌面登錄檔；live＝電腦上開著；desktop＝這個對話上過電腦（登錄檔或舊段對照表有它，從手機開、沒上過電腦的不顯示
+    「電腦上沒開著」）；executing＝那個行程的 mod 說正在跑。_mod 只給伺服器自己判斷執行中用。"""
+    peer = live_peer_for(sid)
+    act = desk_activity(sid, peer)
+    meta = desk_meta(f)
+    reg = desktop_registry()
+    return {"live": peer is not None, "executing": act["executing"], "started": (peer or {}).get("started") or 0,
+            "desktop": peer is not None or sid in reg or sid in desktop_gens(),
+            "model": meta.get("model", ""), "model_name": meta.get("model_name", ""), "model_key": meta.get("model_key", ""),
+            "effort": meta.get("effort", ""), "at": meta.get("at", 0),
+            "mode": act["mode"] or meta.get("mode") or (reg.get(sid) or {}).get("pm") or "",
+            "_mod": act["mod"]}
+
+
+def _desk_busy(desk, f):
+    """執行中：那個行程有 mod 就聽 mod 的；沒有 mod 的舊行程、手機自己起的工作才看紀錄檔最近有沒有被寫。"""
+    return desk["executing"] if desk.pop("_mod") else _room_busy(f)
+
+
+def _waiting(run, items, recorded=None):
+    """直送電腦的工作裡還沒落地的句子 [{mid, text}]：手機開房接回時畫成排隊中（排隊中離開再回來、重新整理也看得到）。
+    第一句看事件裡有沒有它的下落（落地，或已經講明不等了：行程不在了、閒下來卻找不到它），排隊的看 run.queued。
+    紀錄裡已經有的剔掉（落地通知最多晚一秒才發，這段時間紀錄先寫了）：只比這個工作開始之後的本人文字，一筆只抵一句。
+    剔掉的編號收進 recorded：它們的落地通知晚點才到，手機憑編號知道那句已經畫過，不照通知的內文再畫一次。"""
+    if not getattr(run, "peer", False):
+        return []
+    settled = any(e.get("kind") == "queued" and e.get("mid") == "main" for e in run.events)
+    want = [] if settled else [("main", getattr(run, "main_text", ""))]
+    want += [(m, getattr(run, "queued_text", {}).get(m, "")) for m in list(getattr(run, "queued", {}))]
+    seen = [it.get("text") for it in items if it.get("role") == "user" and it.get("kind") == "text"
+            and _iso_epoch(it.get("ts")) >= run.started - 1]
+    out = []
+    for mid, text in want:
+        if not text:
+            continue
+        if text in seen:
+            seen.remove(text)
+            if recorded is not None:
+                recorded.append(mid)
+            continue
+        out.append({"mid": mid, "text": text})
+    return out
+
+
 @app.get("/api/history/{slug}/{sid}")
 def history(slug: str, sid: str, before: int | None = None, limit: int = 120):
     f = find_room_file(slug, sid)
@@ -583,9 +650,15 @@ def history(slug: str, sid: str, before: int | None = None, limit: int = 120):
     run = _attachable_run(sid)
     out["running_run_id"] = run.id if run else None
     out["n_events"] = len(run.events) if run else 0
-    out["busy"] = (not eng) and _room_busy(f)
+    desk = None if eng else _desk_state(sid, f)
+    out["busy"] = (not eng) and _desk_busy(desk, f)
+    out["desk"] = desk
+    out["moved_to"] = None if (eng or run) else moved_to(slug, sid)
+    recorded = []
     out["run"] = ({"run_id": out["running_run_id"], "n_events": out["n_events"],
-                   "peer": bool(getattr(run, "peer", False))} if run else None)
+                   "peer": bool(getattr(run, "peer", False)),
+                   **({"waiting": _waiting(run, out["items"], recorded), "recorded": recorded}
+                      if getattr(run, "peer", False) else {})} if run else None)
     # 等著的授權／選擇題卡也一起回：手機開房時若這房有即時連線，只會從 n_events 之後接事件，
     # 早就開著的卡片只住在 PERMS 裡，不補這裡就只看得到轉圈圈的 AskUserQuestion、沒有卡（10-06）
     out["pending"] = open_perms(sid) if not eng else []
@@ -692,10 +765,15 @@ def tail(slug: str, sid: str, offset: int = 0):
     """手機旁觀桌面正在跑的對話：回 offset 之後的新內容＋它是不是還在忙。"""
     f = find_room_file(slug, sid)
     if SLUG_ENGINE.get(slug):
-        return {"items": [], "offset": offset, "busy": False, "live": False}
+        return {"items": [], "offset": offset, "busy": False, "live": False, "desk": None, "moved_to": None}
     items, new_off = tail_items(f, max(0, offset))
-    return {"items": items, "offset": new_off, "busy": _room_busy(f),
-            "live": live_peer_for(sid) is not None, "running": _attachable_run(sid) is not None,
+    desk = _desk_state(sid, f)
+    run = _attachable_run(sid)
+    # can_stop：旁觀中要不要顯示停止鍵——那個對話在電腦上開著、mod 說正在跑一輪、而且它的 mod 認得停止票
+    return {"items": items, "offset": new_off, "busy": _desk_busy(desk, f),
+            "live": desk["live"], "running": run is not None, "desk": desk,
+            "can_stop": bool(desk["live"] and _busy(sid, peer := live_peer_for(sid)) and ctl_ready(peer)),
+            "moved_to": None if run else moved_to(slug, sid),
             "pending": open_perms(sid), "answered": pending_perms(sid, answered=True)}
 
 
@@ -867,6 +945,7 @@ class PermBody(BaseModel):
     reason: str = ""   # 例如危險指令攔截 hook 給的說明，卡片上會用警示樣式顯示
     notify_only: bool = False   # 桌面 session 的 PreToolUse 危險指令 hook：只登記卡片（它自己回 ask 讓桌面 app 跳框）
     event: str = ""             # "PermissionRequest" = 與桌面確認框並行的 hook，會等手機答案；同一題會接上既有卡片
+    attended: bool | None = None   # 授權卡 mod 判斷有人操作（桌面 App／互動式終端機）＝電腦上真的也跳了框；沒帶＝不知道
 
 
 class PermAnswerBody(BaseModel):
@@ -884,31 +963,37 @@ async def perm_open(body: PermBody):
             raise HTTPException(404, "這個工作已經結束")
         if run.allow_all:
             return {"perm_id": None, "decision": "allow"}
+        old_uses = []
     else:
         if not _safe_name(body.session_id, r"[A-Za-z0-9-]+"):
             raise HTTPException(400, "缺 session_id")
+        # 同一對話先前跑過一模一樣的指令：開卡當下已經有結果的那幾次記下來，對帳時不認（perm._desktop_answered）。
+        # 要在「找同一題的卡」之前讀完：從找到登記新卡之間不能有等待，不然同時送來的兩次會各開一張
+        old_uses = await asyncio.to_thread(answered_uses, body.session_id, _perm_key(body.tool_input))
         if body.event == "PermissionRequest":
-            # 危險指令 hook 可能已經替同一題開了卡（帶 reason）→ 接上它，不要開第二張
+            # 危險指令 hook 可能已經替同一題開了卡（帶 reason）→ 接上它，不要開第二張。
+            # 對不出「同一題」（Edit、WebFetch… 沒有指令字串）就一律開新卡：以前會接到同對話同工具的任一張開著的卡，
+            # 兩個 Edit 共用一張，手機按一次等於答兩題
             cmd = _perm_key(body.tool_input)
             for pid, p in PERMS.items():
-                if (p.get("sid") == body.session_id and p["answer"] is None and p.get("run_id") is None
-                        and p["tool"] == body.tool_name and (not cmd or p.get("command") == cmd)):
+                if (cmd and p.get("sid") == body.session_id and p["answer"] is None and p.get("run_id") is None
+                        and p["tool"] == body.tool_name and p.get("command") == cmd):
                     p["notify_only"] = False
+                    if body.attended is not None:
+                        p["attended"] = body.attended
+                    # 舊卡可能是上一次同指令的通知卡（那次沒被接上、已經跑完）：照現在的紀錄重算哪些呼叫是舊的
+                    p["old_uses"] = old_uses
+                    persist_perm(pid, p)   # 重啟載回時旗標要對
                     return {"perm_id": pid}
     perm_id = uuid.uuid4().hex[:12]
-    detail = _tool_detail(body.tool_name, body.tool_input)
-    preview = ""
-    if isinstance(body.tool_input, dict):
-        for k in ("command", "content", "new_string", "url"):
-            v = body.tool_input.get(k)
-            if isinstance(v, str) and v.strip():
-                preview = v[:600]
-                break
+    view = perm_view(body.tool_name, body.tool_input)   # preview 留空：舊卡（重啟前落地的）才有，前端兩種都會畫
     PERMS[perm_id] = {"run_id": body.run_id or None, "sid": body.session_id or (run.sid if run else None),
-                      "tool": body.tool_name, "detail": detail, "preview": preview,
+                      "tool": body.tool_name, "detail": view["detail"], "label": view["label"],
+                      "sections": view["sections"], "preview": "",
                       "reason": (body.reason or "")[:800], "answer": None, "by": "", "created": time.time(),
-                      "notify_only": bool(body.notify_only), "cwd": body.cwd or "",
+                      "notify_only": bool(body.notify_only), "cwd": body.cwd or "", "attended": body.attended,
                       "command": _perm_key(body.tool_input),
+                      "old_uses": old_uses,
                       "questions": (body.tool_input.get("questions") if body.tool_name == "AskUserQuestion"
                                     and isinstance(body.tool_input, dict) else None)}
     persist_perm(perm_id, PERMS[perm_id])
@@ -919,6 +1004,9 @@ async def perm_open(body: PermBody):
         # 桌面 session：這個房若剛好有手機端的工作在跑（直送模式），也塞進它的事件流
         rid = BY_SESSION.get(body.session_id)
         if rid and rid in RUNS and not RUNS[rid].done:
+            # 記下塞進哪個工作：答完清落地內容時照它找（手機開的新對話，資料庫裡那個工作的 sid 是空的，用 sid 找不到）
+            PERMS[perm_id]["shown_in"] = rid
+            persist_perm(perm_id, PERMS[perm_id])
             await _emit(RUNS[rid], card)
     return {"perm_id": perm_id}
 
@@ -940,9 +1028,13 @@ async def perm_poll(perm_id: str):
             return {"decision": p["answer"], "answers": p.get("answers") or {}, "free_text": p.get("free_text") or ""}
         if p.get("run_id"):
             run = RUNS.get(p["run_id"])
+            # 這兩種收場卡片不會有自己的答案（pending_answer 清不到）：告訴等的那邊結果的同時，把落地的全文清掉，
+            # 不然要等滿 PERM_TTL 才清
             if not run or run.done:
+                perm_scrub(perm_id)
                 return {"decision": "deny", "reason": "run_ended"}
             if run.allow_all:
+                perm_scrub(perm_id)
                 return {"decision": "allow"}
         await asyncio.sleep(0.5)
     return {"pending": True}
@@ -962,6 +1054,9 @@ async def perm_answer(perm_id: str, body: PermAnswerBody):
         run.allow_all = True
     p["answer"] = "allow" if body.decision == "allow_all" else body.decision
     p["by"] = body.by if body.by in ("desktop", "timeout") else "phone"
+    if p["by"] == "timeout" and body.decision == "ask" and p.get("attended") is False:
+        # 沒人看著的 claude -p 沒有桌面的框可以「改由桌面處理」：等滿 24 小時就是這題放掉了，卡片照實寫（cards.js permNote）
+        p["by"] = "expired"
     p["answered_at"] = time.time()
     p["answers"] = {str(k)[:500]: str(v)[:500] for k, v in (body.answers or {}).items()}
     p["free_text"] = (body.free_text or "")[:2000]
@@ -1137,11 +1232,14 @@ async def _dispatch(body, text, mode, engine):
         if body.sid in BY_SESSION:
             busy = RUNS.get(BY_SESSION[body.sid])
             if busy and not busy.done and getattr(busy, "peer", False):
-                # 桌面行程工作中，手機插話：打斷目前動作、把這句排到最前面，手機繼續追同一條事件流
+                # 桌面行程工作中手機再送一句，手機繼續追同一條事件流。預設＝排隊（跟在電腦上忙碌時打字一樣，
+                # 它忙完接著處理）；明講打斷才打斷目前動作、把這句排到最前面
                 try:
-                    await peer_interrupt(busy, text)
+                    mid = await peer_interrupt(busy, text, "now" if body.interrupt else "next")
                 except Exception as e:
-                    raise HTTPException(500, f"插話失敗：{e}") from e
+                    raise HTTPException(500, f"{'打斷' if body.interrupt else '排隊'}失敗，這句沒有送進去：{e}") from e
+                if not body.interrupt:
+                    return {"run_id": busy.id, "peer": True, "queued": mid}   # mid：手機憑它認這句後來的下落
                 await _emit(busy, {"kind": "note", "text": "已打斷桌面目前的動作並插話，等它回應…"})
                 return {"run_id": busy.id, "peer": True, "interrupted": True}
             raise HTTPException(409, "這個聊天室還在忙，等它回完")
@@ -1152,6 +1250,12 @@ async def _dispatch(body, text, mode, engine):
             cwd = str(HOME)
         else:
             cwd = _head_info(f)["cwd"]
+            # 桌面對話清過、新的一段正開在電腦上：不另起行程接舊段（兩邊會各講各的），請手機先跟到新的一段再送。
+            # 手機停在舊段時旁觀會自己跟過去，這裡只擋那幾秒的空檔
+            mv = moved_to(body.slug, body.sid) if engine == "claude" else None
+            if mv and live_peer_for(mv["sid"]):
+                raise HTTPException(409, "電腦那邊清過對話，這句沒有送出（會送到舊的那一段）。"
+                                         "畫面會自動接到新的一段，接好後再送一次。")
         if not cwd or not Path(cwd).is_dir():
             cwd = str(HOME)
     else:
@@ -1191,8 +1295,12 @@ async def _dispatch(body, text, mode, engine):
         run = Run(uuid.uuid4().hex[:12], body.slug, body.sid, cwd)
         run.peer = True
         register(run, "peer")
-        asyncio.get_event_loop().create_task(run_peer(run, text, peer, f, fallback=(mode, extra)))
-        return {"run_id": run.id, "peer": True}
+        # 電腦那邊正在跑一輪（mod 說的）：這句會排在後面，讓手機先把它顯示成排隊中（落地時 run_peer 會報 mid=main）
+        queued = {"queued": "main"} if not body.interrupt and _busy(body.sid, peer) else {}
+        run.behind = bool(queued)   # run_peer：這句排在電腦那一輪後面，那一輪的收尾不是它的收尾
+        asyncio.get_event_loop().create_task(run_peer(run, text, peer, f, fallback=(mode, extra),
+                                                      priority="now" if body.interrupt else "next"))
+        return {"run_id": run.id, "peer": True, **queued}
 
     run = Run(uuid.uuid4().hex[:12], body.slug, body.sid, cwd)
     register(run, "claude")
@@ -1240,10 +1348,21 @@ async def stop_run(run_id: str):
         run.proc = "stop"
         return {"ok": True}
     if getattr(run, "peer", False):
-        # 直送桌面的工作：停止＝打斷桌面正在做的動作（等同桌面按 Esc），手機繼續看它怎麼收尾
+        # 直送桌面的工作：停止＝停止票，那個對話裡的 mod 中止正在跑的那一輪（等同本人在電腦上按 Esc）
+        turn = (observed(run.sid) or {}).get("turn_id") or "?"   # 票送出前 mod 報的那一輪：被中止的就是它
+        how = await stop_send(run.sid)
+        if how == "aborted":
+            run.stop_aborted = turn   # 中止不會在紀錄檔留下收尾記號，run_peer 憑這個收工
+            return {"ok": True, "stopped": True}
+        if how == "unsure":
+            return {"ok": False, "error": STOP_UNSURE}
+        if how == "idle":
+            run.proc = "stop"   # 電腦那邊沒有回合在跑：沒有東西可停，只是不再追蹤
+            return {"ok": True}
+        # 票沒有被處理（那個行程是 mod 更新前開的，或沒有 mod）：保底，塞一句話叫它停。
+        # 不附「這句不算本人授權」那段提示：停下來不需要授權
         try:
-            await peer_interrupt(run, "使用者從手機按了停止：立刻停下目前的動作，不要繼續，"
-                                      "用一句話說明停在哪裡，然後等下一句指示。")
+            await peer_interrupt(run, PEER_STOP, hint=False)
         except Exception as e:
             log.warning("peer interrupt failed: %s", e)
             run.proc = "stop"
@@ -1273,6 +1392,31 @@ async def stop_run(run_id: str):
     except Exception:
         pass
     return {"ok": True}
+
+
+STOP_UNSURE = "電腦那邊收到了停止的要求，但沒有回報結果，不確定停了沒。看一下畫面，還在跑就再按一次。"
+
+
+class PeerStopBody(BaseModel):
+    sid: str
+
+
+@app.post("/api/peer-stop")
+async def peer_stop(body: PeerStopBody):
+    """旁觀中按停止：手機沒有在追自己送的句子，只是看著電腦上那一輪。走同一張停止票。
+    沒有認得票的 mod 就明講停不了——不退回「塞一句話」：沒有人在追那句話的下落，被扣住也不會有人知道。"""
+    if not body.sid.strip():
+        raise HTTPException(400, "缺 sid")
+    run = _attachable_run(body.sid)
+    if run and getattr(run, "peer", False):
+        return await stop_run(run.id)   # 手機其實有在追這個對話的工作：走它的停止，它才會跟著收工
+    how = await stop_send(body.sid)
+    if how == "aborted":
+        return {"ok": True, "stopped": True}
+    return {"ok": False, "error": STOP_UNSURE if how == "unsure"
+            else "電腦那邊現在沒有在跑的回合，沒有東西可以停。" if how == "idle"
+            # 票沒被處理的原因不只一種（沒人來領、mod 明說沒停成…）：不把「更新前打開的」講成唯一的原因
+            else "手機停不了這個對話。常見的原因：" + CTL_OLD + "也可能是它現在沒有在電腦上開著。要馬上停，到電腦上按 Esc。"}
 
 
 # ---------- 前端 JS 組裝 ----------

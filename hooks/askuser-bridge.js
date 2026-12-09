@@ -79,9 +79,10 @@ async function main() {
 
   let reason;
   if (!answer || answer.skipped) {
+    // 跳過＝沒回答也沒同意，與 mods/perm、perm-bridge.js 同一套說法（以前叫它採用預設，會把需要同意的動作也做下去）
     reason =
-      "使用者這次沒有回答這個提問（已跳過或逾時）。不要重新呼叫 AskUserQuestion，" +
-      "請自行採用最合理的預設繼續做，並在回覆裡註明你採用了什麼假設。";
+      "使用者這次沒有回答這個提問（已跳過或逾時），等於沒有回答、也沒有同意。需要本人同意的動作不要做，說明停在哪裡；" +
+      "不需要同意的部分自行判斷繼續，並在回覆裡註明你採用了什麼假設。不要重新呼叫 AskUserQuestion。";
   } else {
     const parts = [];
     for (const [q, a] of Object.entries(answer.answers || {})) {

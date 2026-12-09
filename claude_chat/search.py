@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from .config import API_CHATS, PROJECTS_DIR
-from .jsonl import _is_meta_user, _loads, _text_of
+from .jsonl import _loads, _text_of, user_views
 from .rooms import scan_rooms
 
 SEARCH_TAIL = 1_500_000   # 每個對話只翻最後 1.5MB
@@ -39,12 +39,17 @@ def _search_file(path, q, engine):
             role = "user" if p["type"] == "user_message" else "assistant"
         else:
             role = rec.get("type") if rec.get("type") in ("user", "assistant") else rec.get("role")
+            if rec.get("type") == "attachment":
+                role = "user"   # 手機排隊的句子被吸進同一輪時記成 attachment（jsonl.user_views）；其餘 attachment 下面會濾掉
             if role not in ("user", "assistant"):
                 continue
             msg = rec.get("message") or rec
             text = _text_of(msg.get("content"))
-            if role == "user" and _is_meta_user(rec, text):
-                continue
+            if role == "user":
+                # 手機直送的那句只搜本人打的正文，不搜附加的提示（併成一筆的幾句一起搜）
+                text = "\n".join(v["text"] for v in user_views(rec, text) if v["kind"] == "text")
+                if not text:
+                    continue
         i = text.lower().find(ql)
         if i < 0:
             continue

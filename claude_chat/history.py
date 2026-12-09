@@ -1,9 +1,18 @@
 # -*- coding: utf-8 -*-
 """歷史訊息：Claude / Codex / API 三種紀錄轉成聊天泡泡；尾讀（旁觀桌面正在跑的對話）。"""
+import re
 import time
 
-from .config import BUSY_WINDOW, MAX_HISTORY_BYTES
-from .jsonl import _ctx_window, _is_meta_user, _loads, _text_of, compact_item, items_from_message
+from .config import BUSY_WINDOW, MAX_HISTORY_BYTES, MODELS
+from .jsonl import (
+    _ctx_window,
+    _iso_epoch,
+    _loads,
+    _text_of,
+    compact_item,
+    items_from_message,
+    user_views,
+)
 
 
 def codex_history(path, limit=120):
@@ -71,7 +80,15 @@ def load_history(path, before=None, limit=120):
         if size > MAX_HISTORY_BYTES:
             f.seek(size - MAX_HISTORY_BYTES)
             f.readline()
-        lines = f.read().decode("utf-8", "replace").splitlines()
+        pos = f.tell()
+        raw = f.read()
+    # 每筆紀錄在整份檔案裡的起點（位元組）：前端拿它對「送出當下讀到哪裡」，判斷這筆是不是送出後才寫的，不靠時鐘。
+    # 照換行位元組切（不用 splitlines）：JSON 字串裡原樣出現的 U+2028 之類字元，splitlines 會把一筆切成兩半
+    lines, offs = [], []
+    for ln in raw.split(b"\n"):
+        lines.append(ln.decode("utf-8", "replace"))
+        offs.append(pos)
+        pos += len(ln) + 1
 
     tool_status = {}
     items = []
@@ -95,11 +112,14 @@ def load_history(path, before=None, limit=120):
                         tool_status[b.get("tool_use_id")] = not b.get("is_error", False)
             text = _text_of(content)
             if rec.get("isCompactSummary"):
-                items.append({"i": idx, "role": "user", "kind": "info",
+                items.append({"i": idx, "o": offs[idx], "role": "user", "kind": "info",
                               "text": text, "label": "前情摘要", "ts": ts})
                 continue
-            if text.strip() and not _is_meta_user(rec, text):
-                items.append({"i": idx, "role": "user", "kind": "text", "text": text, "ts": ts})
+            for v in reversed(user_views(rec, text)):   # items 是倒著收的
+                items.append({"i": idx, "o": offs[idx], "role": "user", **v, "ts": ts})
+        elif rt == "attachment":   # 排隊的句子在兩個工具之間被吸進同一輪：不是 user 紀錄，但一樣是本人從手機送的
+            for v in reversed(user_views(rec, "")):
+                items.append({"i": idx, "o": offs[idx], "role": "user", **v, "ts": ts})
         elif rt == "assistant":
             msg = rec.get("message") or {}
             if context is None and isinstance(msg.get("usage"), dict):
@@ -112,12 +132,12 @@ def load_history(path, before=None, limit=120):
                                "pct": round(tok * 100 / win)}
             got = items_from_message("assistant", msg, ts, tool_status)
             for it in reversed(got):
-                it["i"] = idx
+                it["i"], it["o"] = idx, offs[idx]
                 items.append(it)
         elif rt == "system":
             it = compact_item(rec, ts)
             if it:
-                it["i"] = idx
+                it["i"], it["o"] = idx, offs[idx]
                 items.append(it)
         if len(items) >= limit:
             reached_start = False
@@ -153,8 +173,8 @@ def tail_items(path, offset):
         return [], offset
     items = []
     tool_status = {}
-    for line in chunk[:nl].decode("utf-8", "replace").splitlines():
-        rec = _loads(line)
+    for line in chunk[:nl].split(b"\n"):   # 照換行位元組切（同 load_history）：splitlines 會把含 U+2028 的那一筆切壞
+        rec = _loads(line.decode("utf-8", "replace"))
         if not rec or rec.get("isSidechain"):
             continue
         rt = rec.get("type")
@@ -171,11 +191,12 @@ def tail_items(path, offset):
             text = _text_of(content)
             if rec.get("isCompactSummary"):
                 items.append({"role": "user", "kind": "info", "text": text, "label": "前情摘要", "ts": ts})
-            elif text.strip():
-                if text.lstrip().startswith("<task-notification>"):
-                    items.append({"role": "user", "kind": "info", "text": text, "label": "背景工作回報", "ts": ts})
-                elif not _is_meta_user(rec, text):
-                    items.append({"role": "user", "kind": "text", "text": text, "ts": ts})
+            elif text.lstrip().startswith("<task-notification>"):
+                items.append({"role": "user", "kind": "info", "text": text, "label": "背景工作回報", "ts": ts})
+            else:
+                items += [{"role": "user", **v, "ts": ts} for v in user_views(rec, text)]
+        elif rt == "attachment":
+            items += [{"role": "user", **v, "ts": ts} for v in user_views(rec, "")]
         elif rt == "system":
             it = compact_item(rec, ts)
             if it:
@@ -191,3 +212,62 @@ def tail_items(path, offset):
                     win = _ctx_window(msg.get("model"), tok)
                     items.append({"kind": "ctx", "tokens": tok, "window": win, "pct": round(tok * 100 / win)})
     return items, offset + nl + 1
+
+
+# ---------- 電腦那邊現況（模型／思考力度／權限模式，從紀錄檔讀） ----------
+DESK_SCAN_BYTES = 2 * 1024 * 1024   # 只往回看最後這麼多：最近一筆回覆／使用者紀錄幾乎都在檔尾
+_desk_cache = {}   # str(path) -> (size, meta)：旁觀每 2.5 秒問一次，檔案沒長就不重讀
+_MODEL_KEY = {v: k for k, v in MODELS.items()}
+
+
+def model_name(mid):
+    """claude-opus-5-5 → Opus 5.5；claude-haiku-4-5-20251001 → Haiku 4.5。認不得的原樣回。"""
+    m = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?", mid or "")
+    if not m:
+        return mid or ""
+    return m[1].capitalize() + " " + m[2] + ("." + m[3] if m[3] else "")
+
+
+def desk_meta(path):
+    """紀錄檔最後一筆真的模型回覆的 message.model 與 effort、最近一筆使用者紀錄的 permissionMode。
+    紀錄檔沒有的欄位就是空字串（不猜）。回 {model, model_name, model_key, effort, at, mode}。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    hit = _desk_cache.get(str(path))
+    if hit and hit[0] == size:
+        return hit[1]
+    start = max(0, size - DESK_SCAN_BYTES)
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            lines = f.read(size - start).split(b"\n")
+    except OSError:
+        return {}
+    if start:
+        lines = lines[1:]   # 第一行多半被切在半中間
+    model = effort = mode = ""
+    at = 0.0
+    for raw in reversed(lines):
+        if model and mode:
+            break
+        if not model and b'"assistant"' in raw:
+            rec = _loads(raw.decode("utf-8", "replace"))
+            if rec and rec.get("type") == "assistant" and not rec.get("isSidechain"):
+                mid = (rec.get("message") or {}).get("model")
+                if isinstance(mid, str) and mid and not mid.startswith("<"):   # <synthetic> 是系統插的，不是模型回的
+                    model = mid
+                    effort = rec["effort"] if isinstance(rec.get("effort"), str) else ""
+                    at = _iso_epoch(rec.get("timestamp")) or 0.0
+        if not mode and b'"permissionMode"' in raw:
+            rec = _loads(raw.decode("utf-8", "replace"))
+            if rec and rec.get("type") == "user" and not rec.get("isSidechain") and isinstance(rec.get("permissionMode"), str):
+                mode = rec["permissionMode"]
+    base = re.sub(r"-\d{8}$", "", model)   # 帶日期的完整 id（claude-haiku-4-5-20251001）對回手機選單的短名
+    meta = {"model": model, "model_name": model_name(model), "model_key": _MODEL_KEY.get(model) or _MODEL_KEY.get(base, ""),
+            "effort": effort, "at": at, "mode": mode}
+    if len(_desk_cache) > 200:
+        _desk_cache.clear()
+    _desk_cache[str(path)] = (size, meta)
+    return meta

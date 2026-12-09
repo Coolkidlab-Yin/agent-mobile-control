@@ -135,9 +135,8 @@ $("#keys-toggle").onclick = () => {
 //（紀錄帶著行程啟動時間；電腦把對話重開後舊紀錄就不算）。沒換過就一顆都不亮，不拿手機自己的偏好充數。
 const ROOM_NOTE = "「預設」= 用設定頁裡的全域選擇。從下一句開始生效。";
 const ROOM_NOTE_PEER = "這個對話在電腦上開著：在這裡選，會直接換掉電腦那邊這個對話的模型／思考力度，下一句開始生效。" +
-  "手機看不到電腦那邊目前用的是哪個，亮著的是你上次從手機換成的。" +
+  "亮著的是電腦那邊目前用的（看它最近一次回覆用的是哪個；剛從手機換過、它還沒回下一句時，先亮你換成的）。" +
   "電腦畫面上顯示的模型名稱不會跟著變；那個對話在電腦上被重新啟動後會回到電腦記的設定。";
-const peerRecKey = (kind, sid) => "cc-peer-" + kind + ":" + sid;
 let roomSetBusy = false;   // 換的請求還在路上（最多等電腦 20 秒）：不收新的點擊，免得兩個請求誰先回來不一定
 $("#btn-room").onclick = async () => {
   if (!current) return;
@@ -151,6 +150,8 @@ $("#btn-room").onclick = async () => {
   $("#sheet-room").classList.remove("hidden");
   const lit = (kind) => {
     if (!peer) return roomOv(kind) || "default";
+    // 有電腦那邊現況就照它亮（認不得的模型一顆都不亮），沒有才退回手機換過的紀錄
+    if (here() && current._desk && current._desk.live && current._desk.started === peer.started) return deskPick(kind);
     try {
       const rec = JSON.parse(localStorage.getItem(peerRecKey(kind, room.sid)) || "null");
       return rec && rec.started === peer.started ? rec.v : null;
@@ -173,7 +174,7 @@ $("#btn-room").onclick = async () => {
     if (!peer) { setRoomOv(kind, v); updateRoomBtn(); sync[kind](); return; }
     if (v === "default") { say("電腦上開著的對話沒有「預設」可選：直接點要換成哪一個。"); return; }
     if (!peer.ready) {
-      say("這個對話是在這個功能上線前打開的，還不能從手機換。到電腦上把它關掉重開（或開新對話）就可以。", true);
+      say("這個對話是在小外掛更新前打開的，把它關掉重開就可以。", true);
       return;
     }
     if (roomSetBusy) return;
@@ -188,12 +189,14 @@ $("#btn-room").onclick = async () => {
       });
       if (r.ok) {
         // 先照 sid 記下來（就算人已經離開這個聊天室，電腦那邊也真的換了），再決定要不要動畫面
-        localStorage.setItem(peerRecKey(kind, room.sid), JSON.stringify({ v, started: peer.started }));
+        // seen：換的當下紀錄檔最後一筆回覆的時間，之後有更新的回覆就改信紀錄檔（見 state.js 的 deskPick）
+        const seen = (room._desk && room._desk.at) || 0;
+        localStorage.setItem(peerRecKey(kind, room.sid), JSON.stringify({ v, started: peer.started, seen }));
         localStorage.setItem("cc-room-" + kind + ":" + room.sid, v);   // 電腦關掉後手機自己接手時沿用
       }
       if (!here()) return;
       if (!r.ok) { say("沒換成：" + r.results.map((x) => x.text).join("；"), true); return; }
-      updateRoomBtn();
+      setDesk(current._desk);   // 標題下那排小字跟著換（setDesk 會順便更新按鈕）
       sync[kind]();
       say(r.pending ? "已送到。那個對話正在忙，等它這一輪跑完就會換。"
         : "換好了，電腦那邊下一句開始用。（" + r.results.map((x) => x.text).join("；") + "）");

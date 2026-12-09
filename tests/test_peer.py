@@ -183,7 +183,10 @@ def peer_env(tmp_path, monkeypatch):
     monkeypatch.setitem(PEER._peer, "inflight", {})
     monkeypatch.setattr(PEER, "MODE_FIX", {})
     monkeypatch.setattr(PEER, "MODE_SEEN", {})
+    monkeypatch.setattr(PEER, "OBS", {})   # 觀測 mod 的「正在跑」會影響收工判斷：每個測試從沒有回報開始
     monkeypatch.setattr(PEER, "desktop_registry", lambda: {})
+    # 電腦那個行程活著（假的 pid 4242）：不釘住的話看的是這台機器上剛好有沒有 4242 這個行程。要測「行程不在了」的自己改
+    monkeypatch.setattr(PEER, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 0.3)
     monkeypatch.setattr(PEER, "PEER_IDLE_GAP", 0.05)
     real_sleep = asyncio.sleep
@@ -451,6 +454,7 @@ def test_run_peer_class_mismatch_twice_gives_up_instead_of_looping(peer_env, mon
         assert PEER.observe(SID, "receive", mode="bypassPermissions", mismatch=True)
     events = asyncio.run(drive(box, run, "x", flow))
     assert events[-1]["ok"] is False and "一直在變" in events[-1]["error"] and len(box["sent"]) == 2
+    assert events[-1]["unrun"] is True   # 確定沒執行：手機把那句標成「電腦那邊沒有執行」
 
 
 def test_mismatch_report_with_no_send_waiting_asks_the_mod_for_nothing(peer_env, monkeypatch):
@@ -595,6 +599,7 @@ def test_run_peer_parity_hold_with_no_word_of_its_fate_gives_up_without_resendin
         receipt(last_sent(box)["msg_id"])
     events = asyncio.run(drive(box, run, "x", flow))
     assert events[-1]["ok"] is False and "沒有自動重送" in events[-1]["error"] and len(box["sent"]) == 1
+    assert "unrun" not in events[-1]   # 還扣在電腦那邊，之後可能被放行：不算確定沒執行
 
 
 def test_run_peer_resend_that_is_held_again_stops_there(peer_env):
@@ -609,6 +614,7 @@ def test_run_peer_resend_that_is_held_again_stops_there(peer_env):
         receipt(last_sent(box)["msg_id"])
     events = asyncio.run(drive(box, run, "x", flow))
     assert events[-1]["ok"] is False and "又被" in events[-1]["error"] and len(box["sent"]) == 2
+    assert "unrun" not in events[-1]
 
 
 def test_run_peer_resend_fails_cleanly_when_the_desktop_is_gone(peer_env):
@@ -622,6 +628,7 @@ def test_run_peer_resend_fails_cleanly_when_the_desktop_is_gone(peer_env):
         receipt(last_sent(box)["msg_id"], "expired", "")
     events = asyncio.run(drive(box, run, "x", flow))
     assert events[-1]["ok"] is False and "請再送一次" in events[-1]["error"] and not box["fallback_calls"]
+    assert events[-1]["unrun"] is True
 
 
 def test_run_peer_held_receipt_as_the_very_first_status_is_still_a_parity_hold(peer_env, monkeypatch):
@@ -673,6 +680,7 @@ def test_run_peer_hold_that_is_not_about_class_then_denied_or_expired_says_so(pe
         receipt(mid, "denied", "")
     events = asyncio.run(drive(box, run, "x", flow))
     assert events[-1]["ok"] is False and "拒絕" in events[-1]["error"] and len(box["sent"]) == 1
+    assert events[-1]["unrun"] is True
 
 
 def test_run_peer_refusal_on_the_wire_is_not_mistaken_for_expiry(peer_env):
@@ -686,7 +694,7 @@ def test_run_peer_refusal_on_the_wire_is_not_mistaken_for_expiry(peer_env):
         await until(lambda: said(run, "扣住"), "扣住的說明")
         receipt(mid, "expired", "", detail="refused")
     events = asyncio.run(drive(box, run, "x", flow))
-    assert events[-1]["ok"] is False and "refused" in events[-1]["error"]
+    assert events[-1]["ok"] is False and "refused" in events[-1]["error"] and events[-1]["unrun"] is True
     assert len(box["sent"]) == 1 and not said(run, "重送了")
 
 
@@ -728,6 +736,7 @@ def test_run_peer_parity_hold_denied_on_the_desktop_is_never_resent(peer_env):
             receipt(mid, status, "")
         events = asyncio.run(drive(box, run, "x", flow))
         assert events[-1]["ok"] is False and len(box["sent"]) == 1 and not said(run, "重送了"), status
+        assert events[-1]["unrun"] is True, status
         errors[status] = events[-1]["error"]
     assert "拒絕" in errors["denied"] and "dropped" in errors["dropped"]
 
@@ -849,6 +858,7 @@ def test_run_peer_plain_delivered_receipt_is_not_a_hold(peer_env):
         receipt(last_sent(box)["msg_id"], "delivered", "")
     events = asyncio.run(drive(box, run, "x", flow))
     assert not said(run, "扣住") and events[-1]["ok"] is False and "沒有被執行" in events[-1]["error"]
+    assert "unrun" not in events[-1]   # 電腦那邊收下了，之後可能才動：不算確定
 
 
 def test_receipts_for_messages_we_are_not_tracking_are_ignored(peer_env):
@@ -905,7 +915,7 @@ def test_run_peer_rejected_message_fails_immediately(peer_env):
     box["status"] = "rejected"
     run = mk_run()
     events = asyncio.run(drive(box, run, "x"))
-    assert events[-1] == {"kind": "done", "ok": False, "sid": SID, "error": "桌面那邊拒收（rejected）"}
+    assert events[-1] == {"kind": "done", "ok": False, "sid": SID, "error": "桌面那邊拒收（rejected）", "unrun": True}
 
 
 def test_run_peer_status_unknown_when_desktop_never_reports(peer_env, monkeypatch):
@@ -942,6 +952,18 @@ def test_peer_interrupt_sends_priority_now_and_resets_turn(peer_env):
     run2 = mk_run("p2")
     with pytest.raises(RuntimeError):
         asyncio.run(PEER.peer_interrupt(run2, "x"))
+
+
+def test_stop_fallback_sentence_goes_in_without_the_not_authorised_hint(peer_env):
+    """保底的「立刻停下」那句：打斷（priority now），而且不附「這句不算本人授權」那段——停下來不需要授權。"""
+    box = peer_env
+    run = mk_run()
+    run.peer_info = box["peer"]
+    asyncio.run(PEER.peer_interrupt(run, PEER.PEER_STOP, hint=False))
+    frame = box["sent"][0][1][1]
+    assert frame["priority"] == "now" and PEER.PEER_STOP in frame["message"]["content"]
+    assert PEER.PEER_HINT not in frame["message"]["content"]
+    assert not getattr(run, "queued", None)   # 不是排隊的句子，迴圈不用等它落地
 
 
 def test_run_peer_interrupt_resets_end_turn_so_new_round_is_awaited(peer_env, monkeypatch):
@@ -1078,7 +1100,7 @@ def test_ctl_send_refuses_when_desktop_is_not_open_or_its_mod_predates_the_featu
     ctl_env["live"]["reg"](4242, started=999_000)
     with pytest.raises(PEER.CtlError) as e:
         asyncio.run(PEER.ctl_send(SID, [["effort", "low"]]))
-    assert e.value.status == 409 and "上線前" in e.value.detail
+    assert e.value.status == 409 and e.value.detail == "這個對話是在小外掛更新前打開的，把它關掉重開就可以。"
     ctl_env["live"]["reg"](4242)                 # 登記檔沒有啟動時間：無從判斷，一樣不送
     with pytest.raises(PEER.CtlError):
         asyncio.run(PEER.ctl_send(SID, [["effort", "low"]]))
@@ -1137,3 +1159,653 @@ def test_ctl_send_reports_a_dead_pipe(ctl_env, monkeypatch):
     with pytest.raises(PEER.CtlError) as e:
         asyncio.run(PEER.ctl_send(SID, [["effort", "low"]]))
     assert e.value.status == 502 and not PEER.CTL
+
+
+# ---------- 追蹤中再送一句：排隊（priority next），追到落地或明確失敗 ----------
+# 用獨立行程看到的實況（CLI 2.1.335）：對話正忙時送 priority next 的直送，紀錄檔先多一筆
+# queue-operation enqueue（不帶 msg_id）；之後兩種下場——工具之間被送進同一輪（attachment queued_command，
+# origin 帶 msg_id），或那一輪結束／被中止後開新的一輪（user 紀錄，origin 帶 msg_id）。
+
+@pytest.fixture
+def busy_mod(peer_env, monkeypatch):
+    """那個對話裡有新版觀測 mod、行程活著：它說的「正在跑／沒在跑」信得過。"""
+    monkeypatch.setattr(PEER, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(PEER, "ctl_ready", lambda peer: True)
+    monkeypatch.setattr(PEER, "live_peer_for", lambda sid: peer_env["peer"])
+    return peer_env
+
+
+def queued_cmd(msg_id):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt",
+                                                 "prompt": "<cross-session-message ...>",
+                                                 "origin": {"kind": "peer", "msg_id": msg_id}}}
+
+
+def queued_events(run, main=False):
+    return [(e["mid"], e["state"]) for e in run.events if e["kind"] == "queued" and (main or e["mid"] != "main")]
+
+
+def test_queued_send_is_priority_next_and_the_run_follows_it_until_it_lands_and_is_answered(peer_env, monkeypatch):
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    for how in ("next-turn", "mid-turn"):
+        box["sent"].clear()
+        run = mk_run("q-" + how)
+
+        async def flow(how=how, run=run):
+            first = last_sent(peer_env)["msg_id"]
+            append(peer_env["path"], landed(first), assistant_rec("做第一句", stop_reason="tool_use"))
+            await until(lambda: any(e.get("text") == "做第一句" for e in run.events), "第一句的輸出")
+            mid = await PEER.peer_interrupt(run, "第二句", "next")
+            frame = last_sent(peer_env)
+            assert frame["msg_id"] == mid and frame["priority"] == "next"
+            assert "第二句" in frame["message"]["content"] and PEER.PEER_HINT in frame["message"]["content"]
+            assert getattr(run, "interrupted", False) is False   # 排隊不是打斷
+            if how == "next-turn":
+                append(peer_env["path"], assistant_rec("第一句做完"))   # end_turn：第二句還沒輪到，不能收工
+                await stays_open(run, 0.4)
+                assert queued_events(run) == []
+                append(peer_env["path"], landed(mid))
+            else:
+                append(peer_env["path"], queued_cmd(mid))              # 工具之間被送進同一輪
+            await until(lambda: queued_events(run) == [(mid, "landed")], "第二句落地")
+            await stays_open(run, 0.3)                                  # 落地了但還沒回完
+            append(peer_env["path"], assistant_rec("兩句都做完"))
+        events = asyncio.run(drive(box, run, "第一句", flow))
+        assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}, how
+        assert [s for _, s in queued_events(run)] == ["landed"], how
+        assert PEER._peer["verdict"] == {} and PEER._peer["sent"] == {}, how
+
+
+def test_run_peer_says_when_its_own_sentence_lands(peer_env):
+    """第一句自己也報落地（mid 固定叫 main）：電腦那邊正忙時送的第一句，手機同樣先顯示成排隊中。"""
+    box = peer_env
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], assistant_rec("別的回合的輸出", stop_reason="tool_use"))
+        await until(lambda: any(e["kind"] == "text" for e in run.events), "別的回合的輸出")
+        assert queued_events(run, main=True) == []
+        append(box["path"], queued_cmd(last_sent(box)["msg_id"]), assistant_rec("輪到了"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert queued_events(run, main=True) == [("main", "landed")] and events[-1]["ok"] is True
+
+
+def test_queued_send_that_gets_held_is_said_out_loud_learned_and_not_waited_for(peer_env, monkeypatch):
+    """排隊的那句被扣住：沿用插話那套（記下對的類別、講明白），而且不佔著這個工作等它。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "desktop_registry", lambda: {SID: {"pm": "plan"}})   # 猜 prompting，其實算 bypass
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        assert 'from-mode="prompting"' in last_sent(box)["message"]["content"]
+        receipt(mid)
+        await until(lambda: queued_events(run) == [(mid, "held")], "排隊那句被扣住")
+        assert 'from-mode="bypass"' in PEER._peer_frames(box["peer"], SID, "x")[1]["message"]["content"]
+        append(box["path"], assistant_rec("做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+    held = [e for e in events if e["kind"] == "queued"]
+    assert len(held) == 1 and "扣住" in held[0]["text"] and "再送一次" in held[0]["text"]
+    assert "unrun" not in held[0]   # 扣住的之後可能被放行：不算確定沒執行
+    assert not said(run, "插話")   # 不是插話，不能用插話那句話講
+    assert PEER._peer["verdict"] == {} and PEER._peer["sent"] == {}
+
+
+def test_queued_send_the_desktop_would_not_take_fails_explicitly(peer_env, monkeypatch):
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        receipt(mid, "dropped", "")
+        await until(lambda: queued_events(run) == [(mid, "failed")], "排隊那句明確失敗")
+        append(box["path"], assistant_rec("做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    failed = [e for e in events if e["kind"] == "queued"][0]
+    assert "dropped" in failed["text"] and "沒有執行" in failed["text"]
+    assert failed["unrun"] is True   # 電腦那邊明說不收：確定沒執行，手機那句不再等紀錄認領
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_queued_send_waits_while_the_mod_says_busy_and_fails_once_the_desktop_went_idle_without_taking_it(busy_mod, monkeypatch):
+    """電腦那邊確認正在跑一輪 → 排隊是正常的，等多久都不算失敗。那一輪結束了卻一直沒輪到這句 → 明確失敗，不能無聲消失。"""
+    box = busy_mod
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        await stays_open(run, 1.0)                      # PEER_FIRST_WAIT（0.3）的好幾倍
+        assert queued_events(run) == []
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+        append(box["path"], assistant_rec("做完"))
+        await until(lambda: queued_events(run) == [(mid, "failed")], "明確失敗")
+    events = asyncio.run(drive(box, run, "x", flow))
+    failed = [e for e in events if e["kind"] == "queued"][0]
+    assert "沒有被處理" in failed["text"] and "再送一次" in failed["text"]
+    assert "unrun" not in failed   # 只是紀錄裡找不到：不確定，之後出現了手機照樣認領
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_queued_send_with_no_word_from_a_mod_gets_a_neutral_come_back_later(peer_env):
+    """那個對話沒有（新版）觀測 mod：分不出「正忙」還是「沒收到」，不亂說失敗（重送可能跑兩次），講明之後回來看。"""
+    box = peer_env
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        await until(lambda: queued_events(run) == [(mid, "unknown")], "中性的說明")
+        append(box["path"], assistant_rec("做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    note = [e for e in events if e["kind"] == "queued"][0]
+    assert "之後回來" in note["text"] and "先別重送" in note["text"]
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_mod_word_is_only_trusted_from_the_same_living_process_running_the_new_mod(busy_mod, monkeypatch):
+    peer = busy_mod["peer"]
+    assert PEER._busy(SID, peer) is None                       # 沒回報過
+    PEER.observe(SID, "receive")
+    assert PEER._busy(SID, peer) is None                       # 只報過「手機那句抵達」（伺服器在一輪中途重啟）：不知道在不在跑
+    PEER.observe(SID, "turn.start", turn_id="t1")
+    assert PEER._busy(SID, peer) is True
+    PEER.observe(SID, "turn.complete", turn_id="t1")
+    assert PEER._busy(SID, peer) is False
+    monkeypatch.setattr(PEER, "ctl_ready", lambda peer: False)  # 舊版 mod 會把子代理做完報成整個對話停了
+    assert PEER._busy(SID, peer) is None
+    PEER.observe(SID, "turn.start", turn_id="t2")
+    assert PEER._busy(SID, peer) is True                        # 它說「正在跑」還是可信
+    assert PEER._busy(SID, dict(peer, started=(time.time() + 60) * 1000)) is None   # 那是上一個行程報的
+    monkeypatch.setattr(PEER, "_pid_alive", lambda pid: False)
+    assert PEER._busy(SID, peer) is None                        # 行程已經不在
+
+
+def test_queued_send_that_cannot_reach_the_pipe_raises_and_is_not_waited_for(peer_env):
+    box = peer_env
+    run = mk_run()
+    run.peer_info = box["peer"]
+    box["pipe_error"] = OSError("pipe closed")
+    with pytest.raises(OSError):
+        asyncio.run(PEER.peer_interrupt(run, "第二句", "next"))
+    assert not getattr(run, "queued", None) and PEER._peer["sent"] == {} and run.interrupt_mids == []
+
+
+# ---------- 收下後沒動靜：電腦那邊確認正忙就不是出問題 ----------
+
+def test_run_peer_silence_after_delivery_is_not_a_failure_while_the_mod_says_the_desktop_is_busy(busy_mod):
+    """電腦那邊正在跑一個很久的指令（紀錄檔 90 秒沒長）：這句只是排在後面。中性地說一次、繼續追到它落地。"""
+    box = busy_mod
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        await until(lambda: said(run, "正在忙"), "中性提示")
+        await stays_open(run, 1.0)
+        assert len(said(run, "正在忙")) == 1
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("輪到了"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_run_peer_silence_after_the_busy_turn_ended_still_fails_as_before(busy_mod):
+    box = busy_mod
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        await until(lambda: said(run, "正在忙"), "中性提示")
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1]["ok"] is False and "沒有被執行" in events[-1]["error"]
+
+
+def test_run_peer_silence_with_a_stale_busy_report_still_fails_as_before(busy_mod, monkeypatch):
+    """「正在跑」是上一個行程報的（電腦上重開過）或那個行程已經不在：不能信，照舊當成沒被執行。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "_pid_alive", lambda pid: False)
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1]["ok"] is False and "沒有被執行" in events[-1]["error"] and not said(run, "正在忙")
+
+
+def test_run_peer_held_for_approval_is_not_kept_open_by_a_busy_desktop(busy_mod):
+    """被扣住等核准的那套不變：電腦那邊正忙也一樣說明一次、時間到照舊收工。"""
+    box = busy_mod
+    PEER.observe(SID, "mode", mode="bypassPermissions")
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        receipt(last_sent(box)["msg_id"])
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert len(said(run, "扣住等你核准")) == 1 and not said(run, "正在忙")
+    assert events[-1]["ok"] is True and "還沒開始處理" in events[-1]["error"]
+
+
+# ---------- 停止＝停止票（mod 中止那一輪，等同本人按 Esc） ----------
+
+def test_stop_send_opens_a_stop_ticket_and_reports_what_the_mod_did(ctl_env, monkeypatch):
+    monkeypatch.setattr(PEER, "STOP_WAIT", 0.2)
+    monkeypatch.setattr(PEER, "MODE_SEEN", {})
+    PEER.observe(SID, "mode", mode="default")   # 這個行程的 mod 回報過：伺服器才敢對它開票
+
+    async def go(answer, ack=True):
+        ctl_env["sent"].clear()
+        task = asyncio.create_task(PEER.stop_send(SID))
+        ticket = await _ticket_of(ctl_env["sent"])
+        assert PEER.ctl_claim(ticket, SID) == [["stop", ""]]
+        assert PEER.ctl_claim(ticket, SID) is None            # 一張票只領一次
+        if ack:
+            PEER.ctl_result(ticket, SID, [], ack=True)
+        if answer is not None:
+            PEER.ctl_result(ticket, SID, answer)
+        return await task
+    assert asyncio.run(go([{"command": "stop", "args": "", "text": "aborted"}])) == "aborted"
+    assert asyncio.run(go([{"command": "stop", "args": "", "text": "idle"}])) == "idle"
+    # mod 明說沒停成（引擎不肯、它不認 stop）或回報看不懂：都不算停了，交給保底
+    assert asyncio.run(go([{"command": "stop", "args": "", "error": "mod 不代跑這個指令"}])) is None
+    assert asyncio.run(go([{"command": "stop", "args": "", "text": "aborted", "error": "x"}])) is None
+    assert asyncio.run(go([{"command": "model", "text": "Set model to x"}])) is None
+    assert asyncio.run(go([])) is None
+    # 領了票卻沒回報結果：可能停了也可能沒有。不能再走保底（會變成兩條都做）
+    assert asyncio.run(go(None)) == "unsure"
+    assert asyncio.run(go(None, ack=False)) == "unsure"
+    assert not PEER.CTL
+
+
+def test_stop_wait_covers_ticket_delivery_plus_the_mods_wait_for_the_running_command():
+    """等停止票回報的秒數要蓋得住兩段：票送到 mod 手上（獨立行程實測 1.4～4.7 秒），加上 mod 先把正在跑的
+    指令停掉、最多等它收掉的時間（register.ts 的 CUT_WAIT）。等得比這短，指令難停時 mod 明明會停成，
+    手機卻先看到「不確定停了沒」。"""
+    import re
+    cut_wait = int(re.search(r"const CUT_WAIT = (\d+)", PEER.CTL_MOD.read_text("utf-8")).group(1))
+    assert PEER.STOP_WAIT * 1000 >= 5000 + cut_wait + 500
+
+
+def test_stop_send_with_no_mod_to_take_the_ticket_returns_none_so_the_caller_falls_back(ctl_env, monkeypatch):
+    monkeypatch.setattr(PEER, "STOP_WAIT", 0.2)
+    assert asyncio.run(PEER.stop_send("not-open-sid")) is None
+    ctl_env["live"]["reg"](4242, started=999_000)    # 行程比 mod 檔舊：票會原樣漏進對話，所以不送
+    assert asyncio.run(PEER.stop_send(SID)) is None
+    assert ctl_env["sent"] == []
+    ctl_env["live"]["reg"](4242, started=2_000_000)
+    monkeypatch.setattr(PEER, "MODE_SEEN", {})
+    PEER.observe(SID, "mode", mode="default")         # mod 回報過，這次卻沒來領（例如領票的請求逾時）
+    assert asyncio.run(PEER.stop_send(SID)) is None   # 票送了，但沒有 mod 來領
+    assert len(ctl_env["sent"]) == 1 and not PEER.CTL
+
+    def boom(sock, frames):
+        raise OSError("pipe gone")
+    monkeypatch.setattr(PEER, "_pipe_send", boom)
+    assert asyncio.run(PEER.stop_send(SID)) is None
+
+
+def test_run_peer_ends_once_a_stop_ticket_aborted_the_turn(peer_env, monkeypatch):
+    """停止票中止那一輪不會在紀錄檔留下收尾記號（實測）：靠 stop_aborted 收工，不然會一路追到 45 分鐘上限。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做到一半", stop_reason="tool_use"))
+        await until(lambda: any(e.get("text") == "做到一半" for e in run.events), "輸出")
+        await stays_open(run, 0.3)
+        run.stop_aborted = True   # api 的 stop_run 在 mod 回報 aborted 之後做的事
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_run_peer_ends_after_a_stop_even_if_the_mods_turn_end_report_is_still_on_its_way(busy_mod, monkeypatch):
+    """停止票的結果先到、那一輪的結束回報晚一步：伺服器還以為被中止的那一輪在跑。不能因此當成「排隊的句子接著開跑了」而一直等。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做到一半", stop_reason="tool_use"))
+        await until(lambda: any(e.get("text") == "做到一半" for e in run.events), "輸出")
+        run.stop_aborted = "t1"   # 被中止的就是 mod 報過的那一輪
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def test_run_peer_after_a_stop_keeps_following_the_queued_sentence_that_runs_next(busy_mod, monkeypatch):
+    """實測：那一輪被中止後，排隊的句子馬上接著開跑。停止不能把還沒回完的排隊句一起收掉。
+    兩種先後都要守：旗標先到、那句後落地；那句先落地開跑（mod 已報新的一輪）、旗標才到。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    for order in ("flag-first", "landing-first"):
+        box["sent"].clear()
+        run = mk_run("s-" + order)
+
+        async def flow(order=order, run=run):
+            PEER.observe(SID, "turn.start", turn_id="t1")
+            append(busy_mod["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+            mid = await PEER.peer_interrupt(run, "第二句", "next")
+            await until(lambda: not run.ended_at_reset, "迴圈消化掉排隊的重設旗標")
+            PEER.observe(SID, "turn.complete", turn_id="t1", reason="aborted")
+            if order == "flag-first":
+                run.stop_aborted = True
+                await stays_open(run, 0.3)
+                PEER.observe(SID, "turn.start", turn_id="t2")
+                append(busy_mod["path"], landed(mid))
+            else:
+                PEER.observe(SID, "turn.start", turn_id="t2")
+                append(busy_mod["path"], landed(mid))
+                await until(lambda: queued_events(run) == [(mid, "landed")], "第二句落地")
+                run.stop_aborted = True
+            await stays_open(run, 0.3)
+            append(busy_mod["path"], assistant_rec("第二句做完"))
+        events = asyncio.run(drive(box, run, "x", flow))
+        assert events[-1] == {"kind": "done", "ok": True, "sid": SID, "error": ""}, order
+        assert [e["text"] for e in events if e["kind"] == "text"][-1] == "第二句做完", order
+
+
+# ---------- 停止後的殘筆、併成一筆的排隊句、沒有 mod 就不開票 ----------
+
+DONE_OK = {"kind": "done", "ok": True, "sid": SID, "error": ""}
+
+
+def texts(run):
+    return [e["text"] for e in run.events if e["kind"] == "text"]
+
+
+def test_run_peer_ends_after_a_stop_even_when_leftover_records_arrive_with_or_after_the_flag(busy_mod, monkeypatch):
+    """獨立行程實測（模型正在輸出文字時按停止）：引擎在中止當下補寫兩筆沒有 stop_reason 的 assistant 紀錄
+    （空的 thinking＋已經輸出的半段文字）。這些殘筆跟停止旗標同一圈被讀到、或晚一圈才落檔，都不能把收尾記號洗掉——
+    不然畫面寫著「已停止」，手機卻一路追到 45 分鐘上限。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "PEER_MAX_TAIL", 3)
+    for order in ("same-pass", "later-pass"):
+        box["sent"].clear()
+        run, t = mk_run("a-" + order), {}
+
+        async def flow(order=order, run=run, t=t):
+            PEER.observe(SID, "turn.start", turn_id="t1")
+            append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做到一半", stop_reason="tool_use"))
+            await until(lambda: "做到一半" in texts(run), "輸出")
+            leftover = [assistant_rec("", stop_reason=None), assistant_rec("講到一半的", stop_reason=None)]
+            t["stop"] = time.time()
+            if order == "same-pass":
+                append(box["path"], *leftover)   # 中間沒有 await：迴圈下一圈同時看到旗標與這兩筆還沒讀的紀錄
+                run.stop_aborted = "t1"
+            else:
+                run.stop_aborted = "t1"
+                await until(lambda: run.stop_aborted is None, "迴圈消化掉停止旗標")
+                append(box["path"], *leftover)
+            PEER.observe(SID, "turn.complete", turn_id="t1", reason="aborted")
+        events = asyncio.run(drive(box, run, "x", flow))
+        assert events[-1] == DONE_OK, order
+        assert time.time() - t["stop"] < 1.5, order + "：停止後拖到追蹤上限才收工"
+        assert texts(run)[-1] == "講到一半的", order   # 殘筆照樣播到手機：那是它停下來之前講的話
+
+
+def test_run_peer_after_a_stop_still_follows_a_new_turn_the_mod_reports(busy_mod, monkeypatch):
+    """殘筆的保護只到 mod 回報另一輪開跑為止。實測：按停止之前就在背景的工作跑完會叫醒對話——
+    那一輪的輸出不是殘筆，手機還在追的話要照常追到它收尾。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "PEER_IDLE_GAP", 0.6)   # 留一點時間，讓新的一輪趕在收工前開跑
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做到一半", stop_reason="tool_use"))
+        await until(lambda: "做到一半" in texts(run), "輸出")
+        run.stop_aborted = "t1"
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="aborted")
+        await until(lambda: run.stop_aborted is None, "迴圈消化掉停止旗標")
+        PEER.observe(SID, "turn.start", turn_id="t2")
+        append(box["path"], assistant_rec("被叫醒，接著做", stop_reason="tool_use"))
+        await stays_open(run, 1.2)
+        append(box["path"], assistant_rec("做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == DONE_OK and texts(run)[-1] == "做完"
+
+
+NL = chr(10)
+
+
+def sent_body(frame):
+    """收件端記下的內文（origin.body／members[].body）＝包裝標籤裡面那一段。"""
+    return NL.join(frame["message"]["content"].splitlines()[1:-1])
+
+
+def merged(first_mid, *bodies):
+    """獨立行程實測：兩句以上一起被排進「下一輪」時，引擎把它們併成一筆 user 紀錄——
+    origin 只留第一句的 msg_id，各句的內文放在 origin.members[].body；其餘各句的編號整個紀錄檔都找不到。"""
+    return {"type": "user", "isMeta": True, "message": {"role": "user", "content": "Another Claude session sent a message: ..."},
+            "origin": {"kind": "peer", "msg_id": first_mid, "members": [{"body": b} for b in bodies]}}
+
+
+def test_queued_sentences_merged_into_one_turn_all_count_as_landed(busy_mod):
+    """併成一筆時第二句以後沒有編號可認：靠內文認。不然電腦明明已經處理了，手機過 90 秒卻說「當作沒送成，再送一次」，
+    照做就跑兩次。"""
+    box = busy_mod
+    run = mk_run()
+    seen = {}
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做第一句", stop_reason="tool_use"))
+        a = await PEER.peer_interrupt(run, "繼續", "next")
+        body_a = sent_body(last_sent(box))
+        b = await PEER.peer_interrupt(run, "第三句", "next")
+        body_b = sent_body(last_sent(box))
+        c = await PEER.peer_interrupt(run, "繼續", "next")       # 跟第二句一字不差：各認各的，不能一份內文認兩句
+        append(box["path"], assistant_rec("第一句做完"))
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+        PEER.observe(SID, "turn.start", turn_id="t2")
+        append(box["path"], merged(a, body_a, body_b))
+        await until(lambda: len(queued_events(run)) == 2, "併成一筆的兩句都落地")
+        seen.update(a=a, b=b, c=c)
+        await stays_open(run, 0.8)                                # 第四句還在排；也已經超過「沒動靜」的時限好幾倍
+        assert queued_events(run) == [(a, "landed"), (b, "landed")]
+        append(box["path"], assistant_rec("二三句做完"))
+        PEER.observe(SID, "turn.complete", turn_id="t2", reason="answer")
+        PEER.observe(SID, "turn.start", turn_id="t3")
+        append(box["path"], landed(c), assistant_rec("都做完"))
+    events = asyncio.run(drive(box, run, "第一句", flow))
+    assert queued_events(run) == [(seen["a"], "landed"), (seen["b"], "landed"), (seen["c"], "landed")]
+    assert events[-1] == DONE_OK and PEER._peer["sent"] == {}
+
+
+def test_first_sentence_merged_behind_an_earlier_one_counts_as_landed_too(peer_env):
+    """手機的第一句排在另一句後面一起進下一輪（例如上一個工作沒追完的排隊句還在電腦那邊排著）：
+    併成的那筆帶的是別句的編號，第一句一樣靠內文認，手機上那顆泡泡才不會一直停在「排隊中」。"""
+    box = peer_env
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], merged("someone-elses-msg-id", "別的句子", sent_body(last_sent(box))), assistant_rec("輪到了"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert queued_events(run, main=True) == [("main", "landed")] and events[-1] == DONE_OK
+
+
+def test_queued_sentence_never_seen_after_the_desktop_went_idle_says_to_look_before_resending(busy_mod):
+    """電腦閒下來了、紀錄檔裡卻找不到排隊的那句：手機看不到它被處理，但不能斬釘截鐵叫人重送——先看上面的回覆。"""
+    box = busy_mod
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+        append(box["path"], assistant_rec("做完"))
+        await until(lambda: queued_events(run) == [(mid, "failed")], "明確失敗")
+    events = asyncio.run(drive(box, run, "x", flow))
+    failed = [e for e in events if e["kind"] == "queued"][0]["text"]
+    assert "先看上面的回覆" in failed and "沒有再送一次" in failed and "當作沒送成" not in failed
+
+
+def test_held_first_sentence_does_not_end_the_run_while_a_queued_one_is_still_waiting(busy_mod, monkeypatch):
+    """第一句被扣住期間本人又排了一句，電腦自己的回合剛好收尾：排隊的那句還沒有下落，這個工作不能收。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "desktop_registry", lambda: {SID: {"pm": "plan"}})   # 猜 prompting，其實算 bypass
+    run = mk_run()
+    seen = {}
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        receipt(last_sent(box)["msg_id"])
+        await until(lambda: said(run, "扣住"), "第一句被扣住的說明")
+        seen["mid"] = mid = await PEER.peer_interrupt(run, "第二句", "next")   # 類別已經記下對的，這句進得去
+        append(box["path"], assistant_rec("電腦自己那一輪做完"))
+        await stays_open(run, 0.5)
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+        PEER.observe(SID, "turn.start", turn_id="t2")
+        append(box["path"], landed(mid), assistant_rec("第二句做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert queued_events(run) == [(seen["mid"], "landed")] and texts(run)[-1] == "第二句做完"
+    assert events[-1]["ok"] is True and "先前被扣住的那句沒有執行" in events[-1]["error"]
+
+
+def test_run_peer_gives_the_sentence_a_fresh_grace_period_once_the_busy_turn_ends(busy_mod, monkeypatch):
+    """「電腦那邊正在忙」之後那一輪結束：排在後面的這句要到這時才輪得到，「沒動靜」得從 mod 最後一次確認在忙起算，
+    再等滿一個時限。不能一忙完就當場判成沒被執行。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 1.0)
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        await until(lambda: said(run, "正在忙"), "中性提示")     # 從送出起算已經超過時限；mod 剛確認過還在忙
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="answer")
+        await stays_open(run, 0.4)                    # 忙完之後還在寬限期內（從剛才那次確認起算一個時限）
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("輪到了"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == DONE_OK and texts(run) == ["輪到了"]
+
+
+def test_stop_send_opens_no_ticket_for_a_process_that_never_reported_through_the_mod(ctl_env, monkeypatch):
+    """行程比 mod 檔晚啟動不代表它真的載到 mod。伺服器這次啟動後完全沒收過那個行程的回報＝當它沒有 mod：
+    不送票（沒人攔的票號訊息會原樣進到模型的對話），回 None 讓呼叫端直接走保底那句。"""
+    monkeypatch.setattr(PEER, "STOP_WAIT", 0.2)
+    monkeypatch.setattr(PEER, "OBS", {})
+    monkeypatch.setattr(PEER, "MODE_SEEN", {})
+    assert asyncio.run(PEER.stop_send(SID)) is None and ctl_env["sent"] == []
+    PEER.observe(SID, "turn.start", ts=1500, turn_id="old")       # 上一個行程報的（比這個行程的啟動時間早）
+    monkeypatch.setitem(PEER.MODE_SEEN, SID, ("default", 1_500_000))   # 權限模式也是上一個行程報的
+    assert asyncio.run(PEER.stop_send(SID)) is None and ctl_env["sent"] == []
+    for report in (lambda: PEER.observe(SID, "mode", mode="default"), lambda: PEER.observe(SID, "receive")):
+        monkeypatch.setattr(PEER, "OBS", {})
+        monkeypatch.setattr(PEER, "MODE_SEEN", {})
+        ctl_env["sent"].clear()
+        report()                                                   # 這個行程的 mod 報過任何一種：照常開票
+        assert asyncio.run(PEER.stop_send(SID)) is None and len(ctl_env["sent"]) == 1
+
+
+def test_queued_sentence_that_fails_does_not_wipe_the_end_of_the_turn_it_was_queued_behind(peer_env, monkeypatch):
+    """排隊不是打斷：電腦那一輪的收尾記號照樣算數。排隊的那句沒送成（被拒收、被扣住），而那一輪剛好在同一圈收尾——
+    以前收尾記號會被「還有一句要等」洗掉，之後再也沒有紀錄可讀，手機空追到 45 分鐘上限。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "PEER_MAX_TAIL", 3)
+    run, t = mk_run(), {}
+
+    async def flow():
+        append(box["path"], assistant_rec("做到一半", stop_reason="tool_use"))
+        await until(lambda: "做到一半" in texts(run), "輸出")
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        append(box["path"], assistant_rec("做完"))   # 中間沒有 await：迴圈下一圈才一起看到排隊與這筆收尾
+        receipt(mid, "dropped", "")
+        t["end"] = time.time()
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == DONE_OK and queued_events(run)[0][1] == "failed"
+    assert time.time() - t["end"] < 1.5, "排隊句沒送成之後拖到追蹤上限才收工"
+
+
+# ---------- 其他 ----------
+
+def test_run_peer_resend_after_expiry_swallowed_twice_gives_up_and_says_it_did_not_run(peer_env, monkeypatch):
+    """作廢後重送的那句被 mod 擋下、再送最後一次又被擋：放棄，而且是「確定沒執行」（帶 unrun）。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "live_peer_for", lambda sid: box["peer"])
+    run = mk_run()
+
+    async def flow():
+        receipt(last_sent(box)["msg_id"])
+        await until(lambda: said(run, "扣住"), "扣住的說明")
+        receipt(last_sent(box)["msg_id"], "expired", "")
+        await until(lambda: len(box["sent"]) == 2, "作廢後重送")
+        assert PEER.observe(SID, "receive", mode="bypassPermissions", mismatch=True) is True
+        await until(lambda: len(box["sent"]) == 3, "再送一次")
+        assert PEER.observe(SID, "receive", mode="acceptEdits", mismatch=True) is True
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1]["ok"] is False and "一直在變" in events[-1]["error"] and events[-1]["unrun"] is True
+    assert len(box["sent"]) == 3
+
+
+def test_run_peer_stop_with_a_queued_sentence_does_not_end_before_that_sentence_is_answered(busy_mod, monkeypatch):
+    """排了一句、接著按停止：那一輪被中止，排隊的句子馬上開新的一輪。那句的紀錄與停止旗標在同一圈被讀到，
+    mod 的「另一輪開跑」晚一圈才到（每次大約有零點幾秒的空檔），而模型想了比 PEER_IDLE_GAP 久才有第一筆輸出：
+    手機不能在這段時間先收工。"""
+    box = busy_mod
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    monkeypatch.setattr(PEER, "PEER_IDLE_GAP", 0.2)
+    run = mk_run()
+
+    async def flow():
+        PEER.observe(SID, "turn.start", turn_id="t1")
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("講到一半", stop_reason=None))
+        await until(lambda: "講到一半" in texts(run), "輸出")
+        b = await PEER.peer_interrupt(run, "排隊那句", "next")
+        PEER.observe(SID, "turn.complete", turn_id="t1", reason="aborted")
+        append(box["path"], landed(b))
+        run.stop_aborted = "t1"
+        await until(lambda: run.stop_aborted is None, "迴圈消化掉停止旗標")
+        PEER.observe(SID, "turn.start", turn_id="t2")   # 晚一圈才到
+        await stays_open(run, 0.8)
+        append(box["path"], assistant_rec("排隊那句做完"))
+    events = asyncio.run(drive(box, run, "x", flow))
+    assert events[-1] == DONE_OK and texts(run)[-1] == "排隊那句做完"
+
+
+def test_run_peer_plays_a_reply_that_contains_a_line_separator(peer_env, monkeypatch):
+    """回覆的 JSON 字串裡原樣有 U+2028：追蹤時照 splitlines 切會把這一筆切成兩半——回覆播不出來，
+    收尾記號也跟著不見、手機一直轉到「沒動靜」才收。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "live_peer_for", lambda sid: box["peer"])
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    run = mk_run()
+
+    async def flow():
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("第一行" + chr(0x2028) + "第二行"))
+    events = asyncio.run(asyncio.wait_for(drive(box, run, "x", flow), 20))
+    assert events[-1] == DONE_OK and texts(run) == ["第一行" + chr(0x2028) + "第二行"]
+
+
+def test_landed_events_carry_the_original_text_for_the_phone(peer_env, monkeypatch):
+    """落地通知帶那句的原文（body，不含伺服器附加的提示）：手機排隊中離開再回來、畫面上沒有那顆泡泡時照它補畫。
+    開房接回時的清單（api._waiting）也讀同一份原文。"""
+    box = peer_env
+    monkeypatch.setattr(PEER, "PEER_FIRST_WAIT", 60)
+    run = mk_run()
+    seen = {}
+
+    async def flow():
+        append(box["path"], landed(last_sent(box)["msg_id"]), assistant_rec("做第一句", stop_reason="tool_use"))
+        mid = await PEER.peer_interrupt(run, "第二句", "next")
+        seen["mid"] = mid
+        assert run.main_text == "第一句" and run.queued_text == {mid: "第二句"}
+        append(box["path"], queued_cmd(mid))
+        await until(lambda: len(queued_events(run)) == 1, "第二句落地")
+        append(box["path"], assistant_rec("兩句都做完"))
+    asyncio.run(drive(box, run, "第一句", flow))
+    bodies = [(e["mid"], e.get("body")) for e in run.events if e["kind"] == "queued"]
+    assert bodies == [("main", "第一句"), (seen["mid"], "第二句")]

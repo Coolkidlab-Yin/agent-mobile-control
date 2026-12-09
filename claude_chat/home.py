@@ -58,7 +58,7 @@ def perm_summary(card):
             v = inp.get(key)
             if isinstance(v, str) and v.strip():
                 return v.strip()[:NOTE_MAX]
-    return card.get("tool") or ""
+    return card.get("label") or card.get("tool") or ""
 
 
 def classify(room, pending, last_run, obs, now=None, acked=None):

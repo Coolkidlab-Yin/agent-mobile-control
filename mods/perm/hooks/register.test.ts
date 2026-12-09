@@ -66,17 +66,87 @@ test('伺服器對帳發現桌面已答（decision ask）→ 不留意見、不�
   expect(w.state.bottom).toBe(0)
 })
 
-test('不是 Bash／選擇題、或手機起的 -p 對話 → 直接往下交，不碰伺服器', async ($, on) => {
-  const w = world(on, { env: {} })
-  await ask($, 'Edit', { file_path: 'a' })
-  expect(w.state.bottom).toBe(1)
-  expect(w.reqs.length).toBe(0)
+const DESKTOP = { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }
+
+test('有人操作的桌面對話不分工具都開卡：Edit／Write／WebFetch／外掛工具，手機允許 → allow、不往下交', async ($, on) => {
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['Edit', { file_path: 'C:/p/a.py', old_string: '1', new_string: '2' }],
+    ['Write', { file_path: 'C:/p/b.md', content: 'x' }],
+    ['WebFetch', { url: 'https://example.com', prompt: '找價格' }],
+    ['mcp__gmail__send_message', { to: 'a@b.c' }],
+  ]
+  const w = world(on, { env: DESKTOP, polls: cases.map(() => ({ decision: 'allow' })) })
+  for (const [tool, input] of cases) {
+    const r = await ask($, tool, input)
+    expect(r.decision).toEqual({ behavior: 'allow' })
+  }
+  const opened = w.reqs.filter((q) => q.url.endsWith('/api/perm')).map((q) => q.body)
+  expect(opened).toEqual(cases.map(([tool, input]) => expect.objectContaining({ tool_name: tool, tool_input: input, event: 'PermissionRequest', attended: true })))
+  expect(w.state.bottom).toBe(0)
 })
 
-test('手機起的 -p 對話（有 CLAUDE_CHAT_RUN_ID）不歸這裡', async ($, on) => {
-  const w = world(on, { env: { CLAUDE_CHAT_RUN_ID: 'r1' } })
+test('互動式終端機（entrypoint cli）也算有人操作：Edit 開卡', async ($, on) => {
+  const w = world(on, { env: { CLAUDE_CODE_ENTRYPOINT: 'cli' }, polls: [{ decision: 'allow' }] })
+  const r = await ask($, 'Edit', { file_path: 'a', old_string: '1', new_string: '2' })
+  expect(r.decision).toEqual({ behavior: 'allow' })
+  expect(w.reqs[0]?.body).toEqual(expect.objectContaining({ tool_name: 'Edit', attended: true }))
+})
+
+// -p 沒設 entrypoint 時 CLI 自己填 sdk-cli；拿不到也當沒人看著。
+// 桌面對話的 Bash 裡再起的 claude -p 會繼承 claude-desktop，但多了 CLAUDE_CODE_CHILD_SESSION：也當沒人看著
+for (const env of [{}, { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }, { CLAUDE_CODE_ENTRYPOINT: 'sdk-ts' },
+  { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_CHILD_SESSION: '1' }] as Array<Record<string, string>>) {
+  test('沒人看著的 claude -p（排程、腳本）：只接 Bash／選擇題，其他工具照舊交給下一層、不開卡 ' + JSON.stringify(env), async ($, on) => {
+    const w = world(on, { env })
+    for (const [tool, input] of [['Edit', { file_path: 'a' }], ['WebFetch', { url: 'https://x' }], ['ExitPlanMode', { plan: 'p' }],
+      ['mcp__gmail__send_message', { to: 'a@b.c' }]] as Array<[string, Record<string, unknown>]>) {
+      const r = await ask($, tool, input)
+      expect(r.decision).toBeUndefined()
+    }
+    expect(w.state.bottom).toBe(4)
+    expect(w.reqs.length).toBe(0)
+  })
+}
+
+test('沒人看著的 claude -p 的 Bash 照舊開卡，但標明沒有桌面的框（attended false）', async ($, on) => {
+  const w = world(on, { env: { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }, polls: [{ decision: 'allow' }] })
+  const r = await ask($, 'Bash', { command: 'git push' })
+  expect(r.decision).toEqual({ behavior: 'allow' })
+  expect(w.reqs[0]?.body).toEqual(expect.objectContaining({ tool_name: 'Bash', attended: false }))
+})
+
+test('核准計畫按「核准」→ allow 並帶回原本的輸入（CLI 對核准計畫光 allow 不算數）', async ($, on) => {
+  const w = world(on, { env: DESKTOP, polls: [{ decision: 'allow' }] })
+  const input = { plan: '# 計畫', planFilePath: 'C:/p/plan.md' }
+  const r = await ask($, 'ExitPlanMode', input)
+  expect(r.decision).toEqual({ behavior: 'allow', updatedInput: input })
+  expect(w.reqs[0]?.body).toEqual(expect.objectContaining({ tool_name: 'ExitPlanMode', tool_input: input }))
+  expect(w.state.bottom).toBe(0)
+})
+
+test('核准計畫按「先不要」→ deny，告訴模型別動手、等本人說要改哪裡', async ($, on) => {
+  world(on, { env: DESKTOP, polls: [{ decision: 'deny' }] })
+  const r = await ask($, 'ExitPlanMode', { plan: '# 計畫' })
+  expect(r.decision?.behavior).toBe('deny')
+  const msg = String((r.decision as { message?: string }).message)
+  expect(msg).toContain('沒有核准')
+  expect(msg).toContain('不要開始')
+})
+
+test('選擇題在手機按跳過 → deny，把「需要同意的別做、其他自行判斷」分開講', async ($, on) => {
+  world(on, { polls: [{ decision: 'deny' }] })
+  const r = await ask($, 'AskUserQuestion', { questions: [{ question: 'Q1?' }] })
+  expect(r.decision).toEqual({
+    behavior: 'deny',
+    message: '使用者跳過了這題，等於沒有回答、也沒有同意。需要本人同意的動作不要做，說明停在哪裡；不需要同意的部分自行判斷繼續，不要重問同一題。',
+  })
+})
+
+test('手機起的 -p 對話（有 CLAUDE_CHAT_RUN_ID）不歸這裡，哪種工具都一樣', async ($, on) => {
+  const w = world(on, { env: { CLAUDE_CHAT_RUN_ID: 'r1', ...DESKTOP } })
   await ask($, 'Bash', { command: 'ls' })
-  expect(w.state.bottom).toBe(1)
+  await ask($, 'Edit', { file_path: 'a' })
+  expect(w.state.bottom).toBe(2)
   expect(w.reqs.length).toBe(0)
 })
 
