@@ -17,6 +17,8 @@ function renderAskCard(it, parent) {
 function buildAskCard(questions, head, submit) {
   const card = document.createElement("div");
   card.className = "msg ai ask-card";
+  // 只有一題、單選：一按就送，選項右邊畫箭頭不畫圓圈（圓圈看起來像「先選再按送出」）
+  if ((questions || []).length === 1 && !questions[0].multiSelect) card.classList.add("ask-instant");
   const picked = {};   // question -> Set(labels)
 
   let html = '<div class="ask-head">' + head + "</div>";
@@ -35,7 +37,7 @@ function buildAskCard(questions, head, submit) {
     html += "</div>";
   }
   html += '<div class="ask-free"><input type="text" placeholder="或用打字回答…">' +
-    '<button class="ask-send">送出</button></div>' +
+    '<button class="ask-send">送出文字</button></div>' +
     '<button class="ask-skip">跳過，讓它自己決定</button>';
   card.innerHTML = html;
 
@@ -52,6 +54,8 @@ function buildAskCard(questions, head, submit) {
           return;
         }
         picked[qText] = new Set([label]);
+        // 同一題換選：前一個的勾拿掉（多題卡、送出失敗解鎖後重按，不然會同時兩個勾）
+        qEl.querySelectorAll(".ask-opt.on").forEach((o) => o.classList.remove("on"));
         btn.classList.add("on");
         // 單選題全部答完才送出
         const allQ = [...card.querySelectorAll(".ask-q")];
@@ -150,12 +154,14 @@ function renderPermCard(it, parent) {
     });
     qc.classList.add("perm-card");
     qc.dataset.permId = it.perm_id;
+    qc.dataset.src = it.source || "";
     (parent || msgsEl).appendChild(qc);
     return;
   }
   const card = document.createElement("div");
   card.className = "msg ai ask-card perm-card";
   card.dataset.permId = it.perm_id;
+  card.dataset.src = it.source || "";
   const plan = it.tool === "ExitPlanMode";
   // 只在有人操作的對話（mod 判斷 attended）才屬實；排程、腳本的 claude -p 沒有框可按
   const both = it.source === "desktop" && it.attended ? "（桌面也跳了同一個框，先按的算數）" : "";
@@ -209,4 +215,14 @@ function renderPermCard(it, parent) {
 
 function lockPermCard(permId, note) {
   document.querySelectorAll('.perm-card[data-perm-id="' + permId + '"]').forEach((card) => lockCard(card, note));
+}
+
+/* 房裡還開著、伺服器說已經沒人在等的桌面卡（電腦那邊逾時、對話關了、伺服器重啟、危險指令提醒過了 40 秒）：
+   鎖起來寫明。不鎖的話房裡的「N 張卡在等你」一直算它，點開清卡抽屜卻是 0 張。
+   只動桌面卡：手機自己工作的卡不在 open_perms 裡，不能拿它判斷 */
+function lockStalePerms(openIds) {
+  const open = new Set(openIds);
+  msgsEl.querySelectorAll('.perm-card[data-src="desktop"]:not(.done)').forEach((card) => {
+    if (!open.has(card.dataset.permId)) lockPermCard(card.dataset.permId, "這張已經沒人在等了，電腦那邊逾時或關掉了");
+  });
 }

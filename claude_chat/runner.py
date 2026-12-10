@@ -197,35 +197,36 @@ async def run_api(run, text, engine, model):
     import urllib.error
     import urllib.request
     spec = ENGINES[engine]
-    key = load_keys().get(engine, {}).get("key", "")
-    model = model or load_keys().get(engine, {}).get("model") or spec["model"]
-    if not key:
-        await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
-                          "error": "還沒設定 " + spec["label"] + " 的 API key（設定 → 其他 AI）"})
-        return
-    if not run.sid:
-        run.sid = uuid.uuid4().hex[:16]
-        BY_SESSION[run.sid] = run.id
-        await _emit(run, {"kind": "init", "sid": run.sid})
-
-    msgs = []
-    f = API_CHATS / engine / (run.sid + ".jsonl")
-    if f.exists():
-        for line in f.read_bytes().decode("utf-8", "replace").splitlines():
-            r = _loads(line)
-            if r and r.get("content"):
-                msgs.append({"role": r.get("role", "user"), "content": r["content"]})
-    msgs = msgs[-30:] + [{"role": "user", "content": text}]
-    _api_append(engine, run.sid, "user", text, model)
-
-    body = json.dumps({"model": model, "messages": msgs, "stream": True}).encode()
-    req = urllib.request.Request(
-        spec["base"].rstrip("/") + "/chat/completions", data=body,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-
     acc = []
     loop = asyncio.get_event_loop()
+    # 沒 key、讀寫對話紀錄失敗這些提早結束也都包在 try 裡：每條路都要送 done 並走 finally 放掉 BY_SESSION
     try:
+        key = load_keys().get(engine, {}).get("key", "")
+        model = model or load_keys().get(engine, {}).get("model") or spec["model"]
+        if not key:
+            await _emit(run, {"kind": "done", "ok": False, "sid": run.sid,
+                              "error": "還沒設定 " + spec["label"] + " 的 API key（設定 → 其他 AI）"})
+            return
+        if not run.sid:
+            run.sid = uuid.uuid4().hex[:16]
+            BY_SESSION[run.sid] = run.id
+            await _emit(run, {"kind": "init", "sid": run.sid})
+
+        msgs = []
+        f = API_CHATS / engine / (run.sid + ".jsonl")
+        if f.exists():
+            for line in f.read_bytes().decode("utf-8", "replace").splitlines():
+                r = _loads(line)
+                if r and r.get("content"):
+                    msgs.append({"role": r.get("role", "user"), "content": r["content"]})
+        msgs = msgs[-30:] + [{"role": "user", "content": text}]
+        _api_append(engine, run.sid, "user", text, model)
+
+        body = json.dumps({"model": model, "messages": msgs, "stream": True}).encode()
+        req = urllib.request.Request(
+            spec["base"].rstrip("/") + "/chat/completions", data=body,
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+
         def pump():
             out = []
             with urllib.request.urlopen(req, timeout=180) as resp:

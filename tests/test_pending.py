@@ -106,6 +106,26 @@ def test_send_with_client_msg_id_runs_once_and_rejects_conflicts(client, monkeyp
     assert ok.status_code == 200 and len(started) == 2
 
 
+def test_send_same_id_same_text_new_room_in_another_project_is_not_deduped(client, monkeypatch, tmp_path):
+    """新對話還沒有 sid：同一個編號、同一句送到另一個專案，不能被當成重送接到第一個專案那個 run（那邊根本沒跑）。"""
+    started = []
+
+    async def fake_run_claude(run, text, mode, extra):
+        started.append(run.cwd)
+        await _emit(run, {"kind": "done", "ok": True, "sid": run.sid})
+
+    monkeypatch.setattr(A, "run_claude", fake_run_claude)
+    pa, pb = tmp_path / "proj-a", tmp_path / "proj-b"
+    pa.mkdir()
+    pb.mkdir()
+    body = {"text": "幫我把貓咪排成一列", "engine": "claude", "client_msg_id": "m-x"}
+    r1 = client.post("/api/send", json=dict(body, project=str(pa))).json()
+    r2 = client.post("/api/send", json=dict(body, project=str(pb)))
+    assert r2.status_code == 409 or r2.json()["run_id"] != r1["run_id"]
+    assert client.post("/api/send", json=dict(body, project=str(pa))).json()["run_id"] == r1["run_id"]   # 同專案重送照樣去重
+    assert started == [str(pa)]
+
+
 def test_send_new_room_with_name_passes_it_as_the_session_name(client, monkeypatch, tmp_path):
     """一鍵交接開的新對話沿用舊名字：name 變成 claude 的 --name（寫進紀錄檔的 custom-title），換行收成空白。"""
     got = []

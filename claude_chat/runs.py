@@ -52,6 +52,9 @@ async def _emit(run, ev):
         run.cond.notify_all()
     try:
         store.event_append(run.id, len(run.events) - 1, ev)
+        if ev.get("kind") == "init" and ev.get("sid"):
+            # 三種引擎都先設好 run.sid 才送 init：在這裡補寫資料庫，首頁徽章與重啟提示才查得到新對話的第一輪
+            store.run_bind_sid(run.id, ev["sid"])
         if ev.get("kind") == "done":
             store.run_close(run.id, ev.get("ok"), (ev.get("error") or None))
     except Exception as e:

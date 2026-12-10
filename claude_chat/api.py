@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 import secrets
 import shutil
@@ -54,6 +53,7 @@ from .config import (
     load_keys,
     log,
     save_keys,
+    update_config_file,
 )
 from .desktop import desktop_app_available, desktop_gens, desktop_open, desktop_registry
 from .history import _room_busy, api_history, codex_history, desk_meta, load_history, tail_items
@@ -103,6 +103,7 @@ from .rooms import (
     _room_cache,
     _safe_name,
     find_room_file,
+    live_session_ids,
     load_overlay,
     moved_to,
     save_overlay,
@@ -345,17 +346,12 @@ def set_settings(body: SettingsBody):
     if body.desktop_sync is not None:
         if body.desktop_sync not in ("auto", "manual", "off"):
             raise HTTPException(400, "desktop_sync 只能是 auto / manual / off")
-        CONFIG["desktop_sync"] = body.desktop_sync
         try:
-            user = json.loads(CONFIG_FILE.read_text("utf-8"))
-            if not isinstance(user, dict):
-                user = {}
-        except Exception:
-            user = {}
-        user["desktop_sync"] = body.desktop_sync
-        tmp = CONFIG_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(user, ensure_ascii=False, indent=2), "utf-8")
-        os.replace(tmp, CONFIG_FILE)
+            update_config_file(lambda d: d.update(desktop_sync=body.desktop_sync), CONFIG_FILE)
+        except Exception as e:
+            log.warning("寫回 config.json 失敗，設定沒存：%s", e)
+            raise HTTPException(500, "config.json 讀不到或格式壞掉，設定沒存；先修好檔案再試") from e
+        CONFIG["desktop_sync"] = body.desktop_sync   # 檔案寫成功才改記憶體，不然重開機會跟畫面對不上
     return {"ok": True, "desktop_sync": CONFIG["desktop_sync"]}
 
 
@@ -641,9 +637,9 @@ def history(slug: str, sid: str, before: int | None = None, limit: int = 120):
     f = find_room_file(slug, sid)
     eng = SLUG_ENGINE.get(slug)
     if eng == "codex":
-        out = codex_history(f, limit=min(limit, 400))
+        out = codex_history(f, before=before, limit=min(limit, 400))
     elif eng:
-        out = api_history(f)
+        out = api_history(f, before=before)
     else:
         out = load_history(f, before=before, limit=min(limit, 400))
     out["file"] = str(f)   # Claude 額度用完改由 Codex 接手時，告訴 Codex 完整紀錄在哪
@@ -884,6 +880,8 @@ def room_delete(slug: str, sid: str):
     """刪除＝移到 trash/ 資料夾（可手動救回），不直接銷毀。"""
     if sid in BY_SESSION:
         raise HTTPException(409, "這個聊天室還在忙，先停掉再刪")
+    if sid in live_session_ids():   # 桌機開著的不在 BY_SESSION：搬走了桌機照寫，紀錄會裂成兩份
+        raise HTTPException(409, "桌機還開著這個對話，先在電腦關掉再刪")
     f = find_room_file(slug, sid)
     TRASH_DIR.mkdir(exist_ok=True)
     dest = TRASH_DIR / (slug + "__" + f.name)
@@ -1203,7 +1201,9 @@ async def send(body: SendBody):
     # 同一個編號不同內容＝衝突；建 run 之前就失敗的（4xx）把編號放掉，改過再送不算衝突
     cmid = (body.client_msg_id or "")[:64]
     if cmid:
-        digest = hashlib.sha256(f"{body.sid or ''}|{engine}|{text}".encode("utf-8")).hexdigest()
+        # 新對話沒有 sid：拿專案資料夾補位，不然兩個專案的新對話同編號同一句會被當成重送、接到別人的 run
+        # （sid 是 uuid、專案是磁碟路徑，不會撞；有 sid 的雜湊跟以前一樣，舊的編號照樣認得）
+        digest = hashlib.sha256(f"{body.sid or body.project or ''}|{engine}|{text}".encode("utf-8")).hexdigest()
         state, prev = store.message_claim(cmid, body.sid, digest)
         if state == "conflict":
             raise HTTPException(409, "這個送出編號已經用在不同的內容上")

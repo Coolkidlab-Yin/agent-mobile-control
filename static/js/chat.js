@@ -187,11 +187,28 @@ function updateInterruptChip() {
   scrollBottom();   // 這顆佔掉訊息區一點高度：本來就在底部的跟著捲，最後一則才不會被它蓋住
 }
 
+/* 這間有幾張卡還沒答：輸入列上方給一顆「N 張卡在等你」，點了在這裡開清卡抽屜（只列這間）。
+   用 MutationObserver 看訊息區，畫卡、鎖卡、整份重載哪條路都算得到，不必每個地方記得叫 */
+let cardsTick = 0;
+function updateCardsChip() {
+  cardsTick = 0;
+  const n = current && current.sid ? msgsEl.querySelectorAll(".ask-card:not(.done)").length : 0;
+  const chip = $("#btn-cards");
+  chip.textContent = n + " 張卡在等你 ›";   // 問題和授權都算，不一律說「回答」
+  if (chip.classList.contains("hidden") === !n) return;
+  chip.classList.toggle("hidden", !n);
+  scrollBottom();   // 這一排長出來／收起來會改訊息區高度
+}
+new MutationObserver(() => { if (!cardsTick) cardsTick = requestAnimationFrame(updateCardsChip); })
+  .observe(msgsEl, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+$("#btn-cards").onclick = () => { if (current && current.sid) openInbox(current.sid); };
+
 function showPendingPerms(d) {
   for (const p of d.pending || []) {
     if (!msgsEl.querySelector('.perm-card[data-perm-id="' + p.perm_id + '"]')) { hideTyping(); renderPermCard(p); scrollBottom(); }
   }
   for (const p of d.answered || []) lockPermCard(p.perm_id, permNote(p.answer, p.by, p.tool));
+  if (Array.isArray(d.pending)) lockStalePerms(d.pending.map((p) => p.perm_id));
 }
 
 function startWatch() {
@@ -468,6 +485,8 @@ async function loadHistory(before) {
   } else {
     msgsEl.innerHTML = "";
     msgsEl.appendChild(frag);
+    // 整份重載會把畫面上的卡一起清掉：在等的卡馬上畫回來（回合收尾、回到前景都走這裡，以前要等下一次旁觀輪詢才冒出來）
+    showPendingPerms(data);
     for (const el of localEls()) pointDown(el);   // 重載後同一套規則：說明不在最後一屏的，最底下再留一行
     scrollBottom(true);
   }
@@ -677,11 +696,17 @@ $("#file-input").addEventListener("change", async (e) => {
 });
 
 /* ---------- 送訊息與事件流 ---------- */
-/* 送出編號：同一句重送（斷線後再按一次）沿用同一個，伺服器就不會跑第二次；改過內容再送換新的 */
+/* 送出編號：同一間、同一個 AI、同一句重送（斷線後再按一次）沿用同一個，伺服器就不會跑第二次；改過內容或換了房再送換新的
+   （別間沿用的話：兩邊都是新對話會被接到上一間的 run、上一間根本沒跑；有 sid 的則每次 409 直到改字或重載）。
+   認房兩種擇一：同一個 current 物件（新對話回應弄丟後才拿到 sid，草稿鍵變了但還是這間，不能換號跑第二次），
+   或草稿鍵相同（離開再回來 openRoom 會複製一份新物件，靠 sid／新對話的專案認） */
 let lastSend = null;
-function sendId(text) {
-  if (!lastSend || lastSend.text !== text) {
-    lastSend = { text, id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(16).slice(2) };
+function sendId(text, room) {
+  const engine = room.engine || "claude";
+  if (!lastSend || lastSend.text !== text || lastSend.engine !== engine ||
+      (lastSend.room !== room && lastSend.key !== draftKey(room))) {
+    lastSend = { text, engine, room, key: draftKey(room),
+      id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(16).slice(2) };
   }
   return lastSend.id;
 }
@@ -755,7 +780,7 @@ async function sendMsg(interrupt) {
     }
     if (current.sid) { body.sid = current.sid; body.slug = current.slug; }
     else { body.project = current.project; if (current.name) body.name = current.name; }
-    body.client_msg_id = sendId(text);
+    body.client_msg_id = sendId(text, room);
     if (interrupt) body.interrupt = true;
     const r = await api("/api/send", {
       method: "POST",

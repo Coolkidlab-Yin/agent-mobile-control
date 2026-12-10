@@ -14,11 +14,20 @@ function renderPermBanner() {
     bar.className = "perm-banner";
     listEl.parentNode.insertBefore(bar, listEl);
   }
+  // 2 張以上：數的是卡（同一個對話可能有好幾張、問題和授權混著），點了打開一次清完的抽屜，不是只進第一間
+  if (pendingPerms.length > 1) {
+    const allAsk = pendingPerms.every((x) => x.tool === "AskUserQuestion");
+    bar.innerHTML = (allAsk ? icon("help") : icon("alert")) + pendingPerms.length + " 張卡在等你 · <span>點這裡去按</span>";
+    // 不能直接掛 openInbox：點擊事件會被當成對話編號。allProj：這條數的是所有專案的卡，抽屜也要全列，
+    // 不然首頁選了別的專案時這裡寫 2 張、點開卻是 0 張
+    bar.onclick = () => openInbox(null, true);
+    return;
+  }
   const p = pendingPerms[0];
   const room = rooms.find((r) => (r.gen_sids || [r.sid]).includes(p.sid));
   const isAsk = p.tool === "AskUserQuestion";
   // 不只危險指令：電腦跳的任何確認框（改檔、讀網頁、外掛工具、核准計畫）都會在這裡等
-  bar.innerHTML = (isAsk ? icon("help") : icon("alert")) + (pendingPerms.length > 1 ? pendingPerms.length + " 個對話" : "「" + esc(room ? room.title : "某個對話") + "」") +
+  bar.innerHTML = (isAsk ? icon("help") : icon("alert")) + "「" + esc(room ? room.title : "某個對話") + "」" +
     (isAsk ? "在等你回答問題" : "在等你授權") + " <span>點這裡去按</span>";
   bar.onclick = () => { if (room) openRoom(room); };
 }

@@ -1119,7 +1119,7 @@ def wait_answer(perm_id):
 
 
 def test_inbox_lists_every_waiting_card_and_answers_in_place(page, server):
-    """待處理頂端「N 張卡在等你回答」→ 抽屜裡每張卡標明來自哪個對話，就地作答，伺服器收到的跟在對話頁按的一樣。"""
+    """待處理頂端「N 張卡在等你」→ 抽屜裡每張卡標明來自哪個對話，就地作答，伺服器收到的跟在對話頁按的一樣。"""
     ask = httpx.post(server.url + "/api/perm", json={
         "session_id": SID, "tool_name": "AskUserQuestion", "event": "PermissionRequest",
         "tool_input": {"questions": [{"question": QUESTION, "options": [{"label": "推"}, {"label": "先不要"}]}]},
@@ -1131,7 +1131,7 @@ def test_inbox_lists_every_waiting_card_and_answers_in_place(page, server):
     page.reload()
     page.locator("#home-tabs button[data-v='todo']").click()
     bar = page.locator(".inbox-bar")
-    expect(bar).to_have_text("2 張卡在等你回答 · 一次清完 ›")
+    expect(bar).to_have_text("2 張卡在等你 · 一次清完 ›")
     bar.click()
     sheet = page.locator("#sheet-inbox")
     expect(sheet).not_to_have_class(re.compile(r"hidden"))
@@ -1424,10 +1424,10 @@ def test_perm_card_post_failure_unlocks_and_can_retry(page, server):
 
 # ---------- 電腦跳的各種確認框，手機都要看得懂 ----------
 
-def _desktop_perm(server, tool, tool_input, attended=True):
+def _desktop_perm(server, tool, tool_input, attended=True, sid=SID):
     """attended：授權卡 mod 判斷這個對話有人操作（桌面 App／互動式終端機），電腦上真的也跳了框。"""
     return httpx.post(server.url + "/api/perm", json={
-        "session_id": SID, "tool_name": tool, "event": "PermissionRequest", "tool_input": tool_input, "attended": attended,
+        "session_id": sid, "tool_name": tool, "event": "PermissionRequest", "tool_input": tool_input, "attended": attended,
     }, timeout=10).json()["perm_id"]
 
 
@@ -3526,3 +3526,273 @@ def test_card_with_left_out_content_warns_at_the_top_and_can_still_be_answered(p
     expect(card.locator(".perm-allow")).to_be_enabled()
     expect(page.locator(".perm-card[data-perm-id='%s']" % short)).to_be_visible()
     expect(page.locator(".perm-card[data-perm-id='%s'] .perm-cut" % short)).to_have_count(0)
+
+
+# ---------- 對話裡的卡片：房間裡就有「一次清完」，不用退回首頁 ----------
+
+def test_room_with_waiting_cards_offers_answering_them_right_here(page, server):
+    """有卡在等時，輸入列上方多一顆「N 張卡在等你」：點了就在這間打開清卡抽屜（只列這間的卡），答完房裡那張也鎖、按鈕收起。
+    房裡的卡在手機上偶爾按不到時，不必退回首頁找「一次清完」。"""
+    mine = _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    _desktop_perm(server, "Bash", {"command": "rm -rf build"}, sid="other-sid-for-cards")
+    page.reload()
+    open_room(page)
+    expect(page.locator(".perm-card[data-perm-id='%s']" % mine)).to_be_visible()
+    chip = page.locator("#btn-cards")
+    expect(chip).to_have_text("1 張卡在等你 ›")
+    chip.click()
+    sheet = page.locator("#sheet-inbox")
+    expect(sheet).to_be_visible()
+    expect(sheet.locator(".perm-card")).to_have_count(1)
+    sheet.locator(".perm-card[data-perm-id='%s'] .perm-allow" % mine).click()
+    expect(page.locator("#messages .perm-card[data-perm-id='%s']" % mine)).to_have_class(re.compile(r"\bdone\b"))
+    expect(chip).to_be_hidden()
+
+
+def test_full_reload_of_the_room_keeps_the_waiting_card(page, server):
+    """整份重載歷史（回合收尾、回到前景）會把畫面清掉重畫：在等的卡要跟著馬上畫回來，不能消失到下一次旁觀輪詢才冒出來。"""
+    pid = _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    page.reload()
+    open_room(page)
+    expect(page.locator(".perm-card[data-perm-id='%s']" % pid)).to_have_count(1)
+    page.evaluate("stopWatch(); loadHistory()")
+    page.wait_for_timeout(600)
+    expect(page.locator(".perm-card[data-perm-id='%s']" % pid)).to_have_count(1)
+
+
+def test_design_tips_applied(page, server):
+    """幾條排版與觸控細節：關掉偽粗斜體、避頭尾、小膠囊按鈕可按範圍 ≥44px、搜尋框的鍵盤顯示「搜尋」。"""
+    _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    page.reload()
+    open_room(page)
+    css = page.evaluate("(() => { const s = getComputedStyle(document.body);"
+                        " return [s.fontSynthesis || s.getPropertyValue('font-synthesis'), s.lineBreak]; })()")
+    assert css[0].startswith("none") and css[1] == "strict"
+    chip = page.locator("#btn-cards")
+    expect(chip).to_be_visible()
+    hit = page.evaluate("""() => { const c = document.querySelector('#btn-cards'), r = c.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const at = (y) => { const t = document.elementFromPoint(x, y); return !!t && (t === c || c.contains(t)); };
+      return {h: Math.round(r.height), top: at(r.top - 2), bottom: at(r.bottom + 2)}; }""")
+    assert hit == {"h": 38, "top": True, "bottom": True}
+    assert page.get_attribute("#search", "enterkeyhint") == "search"
+    assert page.get_attribute("#home-search", "enterkeyhint") == "search"
+
+
+def test_stale_desktop_card_is_locked_so_room_button_matches_the_sheet(page, server):
+    """伺服器說那張桌面卡已經沒人在等（逾時、對話關了）：房裡那張要鎖起來寫明，「N 張卡在等你」跟著收起，
+    不能按鈕寫 1 張、點開抽屜卻是 0 張。手機自己工作的卡不在 open_perms 裡，不能被這條規則誤鎖。"""
+    pid = _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    page.reload()
+    open_room(page)
+    chip = page.locator("#btn-cards")
+    expect(chip).to_have_text("1 張卡在等你 ›")
+    page.evaluate("renderPermCard({perm_id: 'phone-own-1', tool: 'Bash', source: 'phone', input: {command: 'ls'}})")
+    expect(chip).to_have_text("2 張卡在等你 ›")
+    page.route("**/api/pending*", lambda route: route.fulfill(json={"items": [], "n_open": 0}))
+    chip.click()
+    expect(page.locator("#inbox-title")).to_have_text("這個對話在等你（0）")
+    card = page.locator("#messages .perm-card[data-perm-id='%s']" % pid)
+    expect(card).to_have_class(re.compile(r"\bdone\b"))
+    expect(card.locator(".ask-note")).to_contain_text("沒人在等")
+    expect(page.locator("#messages .perm-card[data-perm-id='phone-own-1']")).not_to_have_class(re.compile(r"\bdone\b"))
+    expect(chip).to_have_text("1 張卡在等你 ›")
+
+
+def test_watch_tick_locks_desktop_card_that_dropped_out_of_pending(page, server):
+    pid = _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    page.reload()
+    open_room(page)
+    expect(page.locator("#btn-cards")).to_be_visible()
+    page.evaluate("showPendingPerms({pending: [], answered: []})")
+    expect(page.locator("#messages .perm-card[data-perm-id='%s']" % pid)).to_have_class(re.compile(r"\bdone\b"))
+    expect(page.locator("#btn-cards")).to_be_hidden()
+
+
+def test_cards_button_stays_on_screen_and_clear_of_jump_button_spot(page, server):
+    """停止、打斷、清卡三顆同時出現：窄螢幕換行、不超出畫面；清卡鈕靠左，不落在「回到最新」圓鈕的位置（右側）。"""
+    _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    page.reload()
+    open_room(page)
+    expect(page.locator("#btn-cards")).to_be_visible()
+    page.evaluate("document.querySelector('#btn-stop').classList.remove('hidden');"
+                  " document.querySelector('#btn-interrupt').classList.remove('hidden')")
+    page.wait_for_timeout(100)
+    box = page.evaluate("""() => { const vw = innerWidth;
+      const r = (s) => document.querySelector(s).getBoundingClientRect();
+      const c = r('#btn-cards'), i = r('#btn-interrupt'), s = r('#btn-stop');
+      const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const ov = overlap(c, i) || overlap(c, s) || overlap(i, s);
+      return {vw, right: Math.round(c.right), left: Math.round(c.left), ov}; }""")
+    assert box["right"] <= box["vw"] and not box["ov"]
+    assert box["left"] < box["vw"] / 2
+
+
+# ---------- 送出編號只在同一間沿用（A 房回應弄丟後，B 房送同一句被當成重送／一直 409） ----------
+
+def test_lost_send_id_is_reused_only_in_the_same_room(page):
+    """A 房送出的回應弄丟：A 房重送沿用同一個 client_msg_id（新對話中途拿到 sid 也一樣）；別間送同一句要換新的。"""
+    sent = []
+
+    def send(route):
+        sent.append(route.request.post_data_json)
+        route.abort()   # 回應沒回來（斷線）
+
+    page.route("**/api/send", send)
+    page.route("**/api/history/*/other-sid*", lambda route: route.fulfill(json={"items": [], "more": False, "size": 0}))
+
+    def send_text(n, failed):   # n：第幾次送出；failed：這間畫面上應有幾句沒送出
+        page.locator("#input").fill("繼續")
+        page.locator("#btn-send").click()
+        for _ in range(60):
+            if len(sent) >= n:
+                break
+            page.wait_for_timeout(50)
+        expect(page.locator("#messages .msg.user.failed")).to_have_count(failed)
+        return sent[n - 1]["client_msg_id"]
+
+    open_room(page)
+    a1 = send_text(1, 1)
+    assert send_text(2, 2) == a1   # 同一間重送：同一個編號
+    page.evaluate("window.roomA = current; openRoom({slug: '%s', sid: 'other-sid', engine: 'claude', title: 'B 房', "
+                  "project: current.project, project_name: current.project_name})" % SLUG)
+    expect(page.locator("#chat-title")).to_have_text("B 房")
+    assert send_text(3, 1) != a1   # 別間同一句：換新的
+    # 新對話：送出時還沒有 sid，回應弄丟之後才拿到 sid（init 事件），重送仍是同一間
+    page.evaluate("openRoom({slug: null, sid: null, engine: 'claude', title: '新房', project: roomA.project, "
+                  "project_name: roomA.project_name})")
+    expect(page.locator("#chat-title")).to_have_text("新房")
+    n1 = send_text(4, 1)
+    assert n1 not in (a1, sent[2]["client_msg_id"])
+    page.evaluate("current.sid = 'late-sid'")
+    assert send_text(5, 2) == n1
+    # 另一個專案的新對話送同一句：換新的
+    page.evaluate("openRoom({slug: null, sid: null, engine: 'claude', title: '別的專案', project: 'D:\\\\elsewhere', "
+                  "project_name: 'elsewhere'})")
+    expect(page.locator("#chat-title")).to_have_text("別的專案")
+    assert send_text(6, 1) not in (a1, n1)
+
+
+# ---------- 選項卡、數量字眼、對比 ----------
+
+def test_single_select_keeps_one_check_per_question_and_one_question_card_reads_as_tap_to_send(page, server):
+    """單選題換選另一個，同一題前一個的勾要拿掉（多題卡、送出失敗解鎖後重按都會遇到）；
+    只有一題的單選卡一按就送：選項右邊是箭頭不是空心圓，打字那顆寫「送出文字」。"""
+    pid = _desktop_perm(server, "AskUserQuestion", {"questions": [{"question": "週末要去哪？",
+                                                                    "options": [{"label": "海邊"}, {"label": "山上"}]}]})
+    page.reload()
+    open_room(page)
+    card = page.locator(".perm-card[data-perm-id='%s']" % pid)
+    expect(card).to_be_visible()
+    expect(card).to_have_class(re.compile(r"\bask-instant\b"))
+    expect(card.locator(".ask-send")).to_have_text("送出文字")
+    arrow = card.locator(".ask-opt").first.evaluate("b => getComputedStyle(b, '::after').content")
+    assert arrow not in ('""', "none")   # 不是空心圓（空字串）
+    page.route("**/api/perm/*/answer", lambda route: route.fulfill(status=500, json={"detail": "壞了"}))
+    card.locator(".ask-opt").first.click()
+    expect(card.locator(".card-status")).to_contain_text("沒送到")
+    expect(card.locator(".ask-opt").nth(1)).to_be_enabled()
+    card.locator(".ask-opt").nth(1).click()
+    expect(card.locator(".card-status")).to_contain_text("沒送到")
+    expect(card.locator(".ask-opt.on")).to_have_count(1)
+    expect(card.locator(".ask-opt.on b")).to_have_text("山上")
+    page.unroute("**/api/perm/*/answer")
+
+    page.evaluate("""() => { window.__sent = [];
+      const c = buildAskCard([{question: '早餐吃什麼？', options: [{label: '蛋餅'}, {label: '飯糰'}]},
+                              {question: '飲料呢？', options: [{label: '豆漿'}, {label: '紅茶'}]}],
+                             '它想問你', (a) => window.__sent.push(a));
+      c.id = 'two-q'; msgsEl.appendChild(c); }""")
+    two = page.locator("#two-q")
+    expect(two).not_to_have_class(re.compile(r"\bask-instant\b"))   # 兩題要都答完才送，保留圓圈
+    q1 = two.locator(".ask-q").first
+    q1.locator(".ask-opt").first.click()
+    q1.locator(".ask-opt").nth(1).click()
+    expect(q1.locator(".ask-opt.on")).to_have_count(1)
+    expect(q1.locator(".ask-opt.on b")).to_have_text("飯糰")
+    assert page.evaluate("window.__sent") == []
+    for w in (390, 375):   # 「送出文字」那一列在窄螢幕不換行
+        page.set_viewport_size({"width": w, "height": 800})
+        row = card.locator(".ask-free").evaluate("""f => { const i = f.querySelector('input').getBoundingClientRect(),
+          b = f.querySelector('.ask-send').getBoundingClientRect();
+          return {same: Math.abs(i.top - b.top) < 2, h: Math.round(b.height), inW: Math.round(i.width)}; }""")
+        assert row["same"] and row["h"] <= 48 and row["inW"] >= 120, (w, row)
+
+
+def test_list_banner_counts_cards_and_opens_the_inbox_when_several_wait(page, server):
+    """清單頂端的提示：2 張以上講的是卡的張數（不是幾個對話、也不一律叫授權），點了打開一次清完的抽屜；
+    抽屜裡每答掉一張，標題的數字跟著減。"""
+    ask = _desktop_perm(server, "AskUserQuestion", {"questions": [{"question": "要用哪個顏色？",
+                                                                    "options": [{"label": "藍"}, {"label": "綠"}]}]})
+    bash = _desktop_perm(server, "Bash", {"command": "echo 你好"})
+    page.reload()
+    page.locator("#bottom-nav [data-tab='all']").click()
+    banner = page.locator("#perm-banner")
+    expect(banner).to_have_text("2 張卡在等你 · 點這裡去按")
+    page.clock.install()   # 作答後清單 setTimeout(800) 才重抓：不讓它在測試中途重畫
+    banner.click()
+    expect(page.locator("#sheet-inbox")).not_to_have_class(re.compile(r"hidden"))
+    title = page.locator("#inbox-title")
+    expect(title).to_have_text("等你回答（2）")
+    page.locator("#inbox-body .perm-card[data-perm-id='%s'] .ask-opt" % ask).first.click()
+    expect(title).to_have_text("等你回答（1）")
+    page.locator("#inbox-body .perm-card[data-perm-id='%s'] .perm-deny" % bash).click()
+    expect(title).to_have_text("等你回答（0）")
+    assert wait_answer(bash)["answer"] == "deny"
+
+
+def test_room_row_preview_keeps_room_beside_tags_and_empty_preview_takes_no_line(page):
+    """標籤多時預覽不能被擠成一個字：排不下就讓標籤換到下一行；沒有預覽就不留一行空白。"""
+    page.locator("#bottom-nav [data-tab='all']").click()
+    row = page.locator(".room").first
+    expect(row).to_be_visible()
+    w = row.evaluate("""r => { const b = r.querySelector('.room-bottom'), p = b.querySelector('.room-preview');
+      p.textContent = '今天先把報表整理好再說吧，晚點再看';
+      for (const t of ['第一個很長的標籤', '第二個標籤', '桌機開著']) {
+        const s = document.createElement('span'); s.className = 'tag'; s.textContent = t; b.appendChild(s); }
+      return {w: p.getBoundingClientRect().width, em: parseFloat(getComputedStyle(p).fontSize)}; }""")
+    assert w["w"] >= 8 * w["em"] - 1, w
+    shown = row.evaluate("r => { const p = r.querySelector('.room-preview'); p.textContent = '';"
+                         " return getComputedStyle(p).display; }")
+    assert shown == "none"
+
+
+def test_secondary_text_contrast_in_dark_and_light(page, server):
+    """深色：工作台分頁沒選中的字、卡片下方小字、清單時間改用比 --dim 亮一階的顏色（極光玻璃上要 ≥4.5:1）；
+    淺色：對話面板兩段說明用 --sub，自己的泡泡漸層青色那端加深到白字 ≥4.5:1。"""
+    page.emulate_media(color_scheme="dark")
+    page.reload()
+    want = "rgb(182, 186, 210)"
+    tab = page.locator("#home-tabs button:not(.on)").first
+    assert tab.evaluate("b => getComputedStyle(b).color") == want
+    assert tab.locator("i").evaluate("i => getComputedStyle(i).color") == want
+    page.evaluate("""() => { for (const c of ['hc-meta', 'room-time']) {
+      const d = document.createElement('div'); d.className = c; d.id = 'probe-' + c; document.body.appendChild(d); } }""")
+    for c in ("hc-meta", "room-time"):
+        assert page.locator("#probe-" + c).evaluate("d => getComputedStyle(d).color") == want, c
+    page.emulate_media(color_scheme="light")
+    page.reload()
+    sub = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--sub').trim()")
+    assert sub == "#474c66"
+    notes = page.locator("#sheet-room .setting-note")
+    expect(notes).to_have_count(2)
+    for i in range(2):
+        assert notes.nth(i).evaluate("n => getComputedStyle(n).color") == "rgb(71, 76, 102)"
+    assert page.locator("#health-line").evaluate("n => getComputedStyle(n).color") == "rgb(102, 107, 134)"   # 其他說明不動
+    bub = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--user-bub').trim()")
+    assert bub == "linear-gradient(135deg, #138577, #6a4fe0)"
+
+
+def test_list_banner_opens_every_project_card_even_when_home_filters_another_project(page, server):
+    """清單上方「N 張卡在等你」數的是所有專案的卡：首頁選了別的專案時，點開的抽屜也要全列，不能 0 張。"""
+    _desktop_perm(server, "Bash", {"command": "git push origin main"})
+    _desktop_perm(server, "Bash", {"command": "rm -rf build"})
+    page.reload()
+    if page.evaluate("listTab") != "all":
+        page.locator("#bottom-nav [data-tab='all']").click()
+    page.evaluate("projFilter = 'some-other-project'")
+    banner = page.locator("#perm-banner")
+    expect(banner).to_contain_text("2 張卡在等你")
+    banner.click()
+    expect(page.locator("#inbox-title")).to_have_text("等你回答（2）")
+    expect(page.locator("#inbox-body .perm-card")).to_have_count(2)

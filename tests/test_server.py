@@ -141,3 +141,29 @@ def test_startup_runs_once_when_bound_to_two_addresses(monkeypatch, tmp_path):
     monkeypatch.setattr(S.asyncio, "set_event_loop_policy", lambda *a: None)
     S.main()
     assert seen == [("127.0.0.1", "auto"), ("100.64.0.1", "off")]
+
+
+def test_bind_hosts_waits_while_tailscale_ip_cannot_be_bound_yet(monkeypatch):
+    """Tailscale 正在連線途中：tailscale ip 已經回 100.x，但這個位址還綁不上。直接拿去開的話 uvicorn 會 sys.exit，
+    連 127.0.0.1 一起停掉。要等到綁得上才放進清單。"""
+    from types import SimpleNamespace
+
+    import claude_chat.config as C
+    binds = [False, True]
+    monkeypatch.setitem(C.CONFIG, "bind_tailscale", True)
+    monkeypatch.setattr(C.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="100.1.2.3\n"))
+    monkeypatch.setattr(C, "can_bind", lambda host: binds.pop(0))
+    monkeypatch.setattr(C.time, "sleep", lambda _: None)
+    assert C.bind_hosts() == ["127.0.0.1", "100.1.2.3"] and not binds
+
+
+def test_can_bind_says_no_for_an_address_this_machine_does_not_have(monkeypatch):
+    import socket
+
+    import claude_chat.config as C
+    with socket.socket() as s:   # 拿一個空的埠：PORT 本身可能正被別的服務用著
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    monkeypatch.setattr(C, "PORT", port)
+    assert C.can_bind("127.0.0.1") is True
+    assert C.can_bind("192.0.2.1") is False   # TEST-NET-1：保證不是本機位址

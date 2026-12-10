@@ -21,7 +21,7 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <link rel="icon" type="image/png" href="/static/icon-192.png">
-<link rel="stylesheet" href="/static/style.css?v=m32">
+<link rel="stylesheet" href="/static/style.css?v=m36">
 </head>
 <body>
 
@@ -44,7 +44,7 @@
       <p id="home-hero-sub" class="hero-sub"></p>
     </div>
     <div class="search-wrap">
-      <input id="home-search" type="search" placeholder="搜尋對話（名字、內容）…" autocomplete="off">
+      <input id="home-search" type="search" placeholder="搜尋對話（名字、內容）…" autocomplete="off" enterkeyhint="search">
       <span class="proj-slot"><select id="proj-select" class="proj-select" aria-label="選專案"><option value="全部">全部專案</option></select></span>
     </div>
     <div id="home-list" class="home-list">
@@ -53,7 +53,7 @@
   </div>
   <div id="pane-all" class="pane hidden">
     <div class="search-wrap">
-      <input id="search" type="search" placeholder="搜尋聊天室…" autocomplete="off">
+      <input id="search" type="search" placeholder="搜尋聊天室…" autocomplete="off" enterkeyhint="search">
       <span class="proj-slot"></span>
     </div>
     <div id="room-list" class="room-list">
@@ -97,6 +97,8 @@
   <div class="act-row">
     <button id="btn-stop" class="send-btn stop hidden">■</button>
     <button id="btn-interrupt" class="interrupt-chip hidden">打斷，先處理這句</button>
+    <!-- 這間有卡在等：點了就在這裡打開清卡抽屜。房裡的卡在手機上偶爾按不到時，不用退回首頁找「一次清完」 -->
+    <button id="btn-cards" class="cards-chip hidden"></button>
   </div>
   <div class="composer">
     <button id="btn-attach" class="attach-btn" title="傳圖片或文件" aria-label="傳圖片或文件" data-icon="plus"></button>
@@ -269,6 +271,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=m37"></script>
+<script src="/static/app.js?v=m40"></script>
 </body>
 </html>

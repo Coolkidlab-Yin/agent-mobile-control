@@ -296,6 +296,27 @@ def test_run_api_without_key_explains_where_to_set_it(api_env):
     assert run.events[-1]["ok"] is False and "還沒設定 Grok 的 API key" in run.events[-1]["error"]
 
 
+def test_run_api_without_key_on_existing_room_still_frees_the_room(api_env):
+    # 沒設 key 提早結束也要走收尾：不然 BY_SESSION 一直佔著，這個房間之後每次送出都 409 到重啟
+    api_env["keys"].clear()
+    run = mk_run()
+    asyncio.run(RN.run_api(run, "hi", "grok", None))
+    assert run.done and run.events[-1]["ok"] is False and "還沒設定 Grok 的 API key" in run.events[-1]["error"]
+    assert not BY_SESSION and "r1" not in RUNS
+
+
+def test_run_api_history_write_failure_sends_done_and_frees_the_room(api_env, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("磁碟滿了")
+    monkeypatch.setattr(RN, "_api_append", boom)
+    api_env["set"](sse("不該走到這"))
+    run = mk_run()
+    asyncio.run(RN.run_api(run, "hi", "grok", None))
+    assert run.done and run.events[-1]["kind"] == "done" and run.events[-1]["ok"] is False
+    assert "磁碟滿了" in run.events[-1]["error"]
+    assert not BY_SESSION and "r1" not in RUNS and not api_env["requests"]
+
+
 def test_run_api_streams_reply_persists_chat_and_sends_history(api_env):
     api_env["set"](sse("你", "好"))
     run = mk_run(sid=None)

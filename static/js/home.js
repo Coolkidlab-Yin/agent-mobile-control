@@ -68,8 +68,8 @@ function renderHome() {
   if (waiting) {
     const bar = document.createElement("button");
     bar.className = "inbox-bar";
-    bar.textContent = waiting + " 張卡在等你回答 · 一次清完 ›";
-    bar.onclick = openInbox;
+    bar.textContent = waiting + " 張卡在等你 · 一次清完 ›";   // 有問題也有授權，不一律說「回答」
+    bar.onclick = () => openInbox();   // 不能直接掛 openInbox：點擊事件會被當成對話編號
     homeListEl.appendChild(bar);
   }
   const inList = new Set(shown.map((r) => r.sid)), isDup = dupTitles(shown);
@@ -100,18 +100,21 @@ function renderHomeSearch(pool, q) {
 
 /* 一次清完：/api/pending 的卡（桌面授權、桌面選擇題、手機工作的授權與提問）依時間排好，就地作答；
    卡片本體跟對話頁同一套（cards.js），答完一樣上鎖；工作台 25 秒才輪詢一次，所以在抽屜裡按了就順手刷新。 */
-async function openInbox() {
+let inboxFor = null;   // 抽屜載好時記下從哪開的（""＝工作台、sid＝某間房）；null＝還在載入，答卡不改標題
+async function openInbox(sid, allProj) {   // sid：從房裡開，只列這間的卡；allProj：不套首頁的專案篩選
   const mask = $("#sheet-inbox"), body = $("#inbox-body");
+  inboxFor = null;
   body.innerHTML = '<div class="empty-hint">載入中…</div>';
   mask.classList.remove("hidden");
   let d;
   try { d = await api("/api/pending"); }
   catch (e) { body.innerHTML = '<div class="empty-hint">拿不到：' + esc(e.message) + "</div>"; return; }
   const bySid = {};
-  for (const r of rooms) bySid[r.sid] = r;
-  const items = d.items.filter((it) => !it.waiter_gone &&
-    (projFilter === "全部" || (bySid[it.sid] && bySid[it.sid].project_name === projFilter)));
-  $("#inbox-title").textContent = "等你回答（" + items.length + "）";
+  for (const r of rooms) for (const s of r.gen_sids || [r.sid]) bySid[s] = r;   // 卡可能掛在這間清過之前的舊段編號上
+  const items = d.items.filter((it) => !it.waiter_gone && (sid ? it.sid === sid :
+    allProj || projFilter === "全部" || (bySid[it.sid] && bySid[it.sid].project_name === projFilter)));
+  if (sid && current && current.sid === sid) lockStalePerms(items.map((it) => it.perm_id).filter(Boolean));   // 房裡的按鈕跟抽屜對得上
+  $("#inbox-title").textContent = (sid ? "這個對話在等你（" : "等你回答（") + items.length + "）";
   body.innerHTML = items.length ? "" : '<div class="empty-hint">現在沒有卡在等你</div>';
   body.onclick = (e) => { if (e.target.closest("button")) setTimeout(() => loadRooms(true), 800); };
   for (const it of items) {
@@ -119,12 +122,19 @@ async function openInbox() {
     const head = document.createElement("div");
     head.className = "inbox-from";
     head.textContent = (r ? (r.project_name || "") + " · " + (r.title || "對話") : "某個對話") + " · " + ago(it.created);
-    if (r) head.onclick = () => { mask.classList.add("hidden"); openRoom(r); };
+    if (r && !sid) head.onclick = () => { mask.classList.add("hidden"); openRoom(r); };
     body.appendChild(head);
     if (it.kind === "ask") renderAskCard(it, body);
     else renderPermCard(it, body);
   }
+  inboxFor = sid || "";
 }
+/* 抽屜開著時答掉一張（cards.js lockCard 加 .done），標題的數字跟著減；格式跟打開時一樣 */
+new MutationObserver(() => {
+  if (inboxFor === null || $("#sheet-inbox").classList.contains("hidden")) return;
+  const n = $("#inbox-body").querySelectorAll(".ask-card:not(.done)").length;
+  $("#inbox-title").textContent = (inboxFor ? "這個對話在等你（" : "等你回答（") + n + "）";
+}).observe($("#inbox-body"), { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
 
 function homeCard(r, depth, inList, dup, showSection) {
   const el = document.createElement("div");

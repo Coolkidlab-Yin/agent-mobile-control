@@ -15,7 +15,7 @@ from .jsonl import (
 )
 
 
-def codex_history(path, limit=120):
+def codex_history(path, before=None, limit=120):
     """Codex rollout → 聊天泡泡（走 event_msg 層）。"""
     items = []
     ctx = None
@@ -53,11 +53,18 @@ def codex_history(path, limit=120):
             tok = (tot.get("input_tokens") or 0) + (tot.get("cached_input_tokens") or 0)
             if tok and win:
                 ctx = {"tokens": tok, "window": win, "pct": round(tok * 100 / win)}
-    more = len(items) > limit
-    return {"items": items[-limit:], "oldest": 0, "more": more, "context": ctx}
+    return {**_page(items, before, limit), "context": ctx}
 
 
-def api_history(path, limit=200):
+def _page(items, before, limit):
+    """往前翻頁：before 是上一頁最舊那筆的行號，只取比它更早的；oldest 給前端下次當 before 用。"""
+    if before is not None:
+        items = [it for it in items if it["i"] < before]
+    page = items[-limit:]
+    return {"items": page, "oldest": page[0]["i"] if page else 0, "more": len(items) > limit}
+
+
+def api_history(path, before=None, limit=200):
     items = []
     try:
         lines = path.read_bytes().decode("utf-8", "replace").splitlines()
@@ -69,7 +76,7 @@ def api_history(path, limit=200):
             continue
         items.append({"i": idx, "role": r.get("role", "assistant"), "kind": "text",
                       "text": r["content"], "ts": r.get("ts")})
-    return {"items": items[-limit:], "oldest": 0, "more": len(items) > limit, "context": None}
+    return {**_page(items, before, limit), "context": None}
 
 
 # ---------- 歷史訊息 ----------
@@ -81,7 +88,11 @@ def load_history(path, before=None, limit=120):
             f.seek(size - MAX_HISTORY_BYTES)
             f.readline()
         pos = f.tell()
-        raw = f.read()
+        raw = f.read(max(0, size - pos))   # 只讀到量好的大小：之後才寫進來的交給尾讀，不然會出現兩次
+    # 最後一行可能還沒寫完：切在最後一個換行，size 跟著停在那行開頭，尾讀從那裡接手才讀得到整行
+    nl = raw.rfind(b"\n")
+    raw = raw[:nl + 1] if nl >= 0 else b""
+    size = pos + nl + 1 if nl >= 0 else pos
     # 每筆紀錄在整份檔案裡的起點（位元組）：前端拿它對「送出當下讀到哪裡」，判斷這筆是不是送出後才寫的，不靠時鐘。
     # 照換行位元組切（不用 splitlines）：JSON 字串裡原樣出現的 U+2028 之類字元，splitlines 會把一筆切成兩半
     lines, offs = [], []

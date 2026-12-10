@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -40,7 +42,7 @@ CONFIG_DEFAULTS = {
 def load_config():
     cfg = dict(CONFIG_DEFAULTS)
     try:
-        user = json.loads(CONFIG_FILE.read_text("utf-8"))
+        user = json.loads(CONFIG_FILE.read_text("utf-8-sig"))   # 記事本存檔會帶 BOM
         if isinstance(user, dict):
             cfg.update({k: v for k, v in user.items() if k in CONFIG_DEFAULTS})
     except FileNotFoundError:
@@ -54,6 +56,42 @@ def load_config():
 
 
 CONFIG = load_config()
+
+
+# 寫回 config.json 的地方共用一把鎖排隊，免得兩處各自讀－改－換檔互蓋欄位。
+_config_write_lock = threading.Lock()
+
+
+def update_config_file(mutate, path=None):
+    """讀 config.json → mutate(dict) 就地改 → 寫暫存檔再換名。回改完的 dict。
+    檔案不存在才從 {} 開始；讀不到或格式壞掉一律丟例外、不寫，不然會把通行碼、綁定等其他設定整份洗掉。"""
+    path = Path(path or CONFIG_FILE)
+    with _config_write_lock:
+        try:
+            data = json.loads(path.read_text("utf-8-sig"))
+        except FileNotFoundError:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("config.json 最外層不是物件")
+        mutate(data)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, path)
+        return data
+
+
+def can_bind(host, port=None):
+    """這台現在能不能在這個位址開 PORT。uvicorn 綁不上會 sys.exit，SystemExit 從 task 冒出來會把整個事件迴圈
+    （連 127.0.0.1 那個）一起停掉：Tailscale 連線途中 `tailscale ip` 已回 100.x、位址卻還綁不上時，整台斷線。
+    所以開之前先自己試綁一次。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port or PORT))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 
 def bind_hosts():
@@ -70,7 +108,7 @@ def bind_hosts():
                                  text=True, timeout=10,
                                  creationflags=subprocess.CREATE_NO_WINDOW)
             ip = out.stdout.strip().splitlines()[0].strip() if out.stdout.strip() else ""
-            if ip.startswith("100."):
+            if ip.startswith("100.") and can_bind(ip):   # 查得到但還綁不上＝還在連線途中，繼續等
                 hosts.append(ip)
                 return hosts
         except Exception as e:

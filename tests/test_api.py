@@ -1,4 +1,7 @@
 """路由層：驗證、授權、檔案開放範圍、前端 JS 組裝。TestClient 不用 with，所以不會觸發 startup（不去登記 peer pipe）。"""
+import json
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -543,6 +546,24 @@ def test_room_delete_moves_only_that_transcript_to_trash(client, monkeypatch, tm
     assert client.post("/api/room/slug/s-keep/delete").status_code == 409 and keep.exists()   # 還在跑的不准刪
 
 
+def test_room_delete_refuses_while_open_on_desktop(client, monkeypatch, tmp_path):
+    """桌機還開著的對話（不在 BY_SESSION，只有 live 標記）：搬走的話桌機照寫，紀錄會裂成兩份，要擋。"""
+    from claude_chat import rooms as R
+    proj, trash, live = tmp_path / "projects", tmp_path / "trash", tmp_path / "live"
+    monkeypatch.setattr(R, "PROJECTS_DIR", proj)
+    monkeypatch.setattr(R, "LIVE_DIR", live)
+    monkeypatch.setattr(A, "TRASH_DIR", trash)
+    monkeypatch.setattr(A, "save_overlay", lambda d: None)   # 不寫正式的 web-archive.json
+    f = proj / "slug" / "s-live.jsonl"
+    f.parent.mkdir(parents=True)
+    f.write_text('{"type":"user"}\n', "utf-8")
+    live.mkdir()
+    (live / "1.json").write_text(json.dumps({"sessionId": "s-live", "pid": os.getpid()}), "utf-8")   # 自己的 pid：一定活著
+    r = client.post("/api/room/slug/s-live/delete")
+    assert r.status_code == 409 and r.json()["detail"] == "桌機還開著這個對話，先在電腦關掉再刪"
+    assert f.exists() and not trash.exists()
+
+
 # ---------- 手機改桌面對話的模型／思考力度 ----------
 
 def test_peer_set_validates_and_maps_phone_keys_to_cli_arguments(client, monkeypatch):
@@ -617,3 +638,40 @@ def test_peer_settings_says_whether_the_room_can_be_switched_from_the_phone(clie
     assert client.get("/api/peer-settings/s1").json() == {"live": True, "ready": False, "started": 5}
     monkeypatch.setattr(A, "ctl_ready", lambda peer: True)
     assert client.get("/api/peer-settings/s1").json() == {"live": True, "ready": True, "started": 5}
+
+
+# ---------- /api/settings 寫回 config.json：讀不懂就不寫，不能把通行碼等其他設定洗掉 ----------
+
+def test_settings_refuses_to_overwrite_a_config_file_it_cannot_parse(client, monkeypatch, tmp_path):
+    f = tmp_path / "config.json"
+    broken = '{"auth_token": "test-passcode-not-real", "bind_tailscale": true,'   # 寫到一半的壞檔
+    f.write_text(broken, "utf-8")
+    monkeypatch.setattr(A, "CONFIG_FILE", f)
+    monkeypatch.setitem(CONFIG, "desktop_sync", "manual")
+    r = client.post("/api/settings", json={"desktop_sync": "off"})
+    assert r.status_code == 500
+    assert f.read_text("utf-8") == broken            # 檔案原封不動
+    assert CONFIG["desktop_sync"] == "manual"        # 沒寫成功，記憶體裡也不能先改
+
+
+def test_settings_keeps_other_fields_of_a_bom_prefixed_config(client, monkeypatch, tmp_path):
+    import json
+    f = tmp_path / "config.json"
+    f.write_text(json.dumps({"auth_token": "test-passcode-not-real", "bind_tailscale": True}), "utf-8-sig")
+    monkeypatch.setattr(A, "CONFIG_FILE", f)
+    monkeypatch.setitem(CONFIG, "desktop_sync", "manual")
+    assert client.post("/api/settings", json={"desktop_sync": "auto"}).json() == {"ok": True, "desktop_sync": "auto"}
+    assert json.loads(f.read_text("utf-8-sig")) == {"auth_token": "test-passcode-not-real", "bind_tailscale": True,
+                                                    "desktop_sync": "auto"}
+
+
+def test_load_config_tolerates_a_bom(monkeypatch, tmp_path):
+    import json
+
+    from claude_chat import config as CFGMOD
+    f = tmp_path / "config.json"
+    f.write_text(json.dumps({"desktop_sync": "off", "extra_hosts": ["example.test"]}), "utf-8-sig")   # 記事本存檔會帶 BOM
+    monkeypatch.setattr(CFGMOD, "CONFIG_FILE", f)
+    monkeypatch.delenv("CLAUDE_CHAT_TOKEN", raising=False)
+    cfg = CFGMOD.load_config()
+    assert cfg["desktop_sync"] == "off" and cfg["extra_hosts"] == ["example.test"]

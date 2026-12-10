@@ -1,5 +1,5 @@
 """歷史訊息與尾讀：手機進房看到的泡泡、工具勾叉、分頁，都從這裡來。"""
-from helpers import assistant, tool_result, tool_use, user, write_jsonl
+from helpers import append_jsonl, assistant, tool_result, tool_use, user, write_jsonl
 
 from claude_chat import history as H
 
@@ -79,3 +79,53 @@ def test_codex_and_api_history(tmp_path):
     ap = write_jsonl(tmp_path / "api.jsonl", [{"role": "user", "content": "q"}, {"role": "assistant", "content": ""},
                                               {"role": "assistant", "content": "a"}])
     assert [i["text"] for i in H.api_history(ap)["items"]] == ["q", "a"]
+
+
+def test_load_history_size_stops_before_half_written_line(tmp_path):
+    """進房那一刻桌面寫到一半的那行：歷史裡沒有它，回的 size 要停在那行開頭，
+    尾讀接手後才能讀到整行（之前 size 指到檔尾，尾讀只讀到後半行，這筆永遠不出現）。"""
+    p = write_jsonl(tmp_path / "half.jsonl", [user("先講一句")])
+    line_start = p.stat().st_size
+    with open(p, "a", encoding="utf-8", newline="\n") as f:
+        f.write('{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"寫到一')
+    out = H.load_history(p)
+    assert [i["text"] for i in out["items"]] == ["先講一句"] and out["size"] == line_start
+    with open(p, "a", encoding="utf-8", newline="\n") as f:
+        f.write('半的回覆"}]},"timestamp":"2026-01-01T00:00:00.000Z"}\n')
+    items, off = H.tail_items(p, out["size"])
+    assert [i["text"] for i in items] == ["寫到一半的回覆"] and off == p.stat().st_size
+
+
+def test_load_history_ignores_lines_appended_after_stat(tmp_path):
+    """量完檔案大小到讀檔之間桌面又寫了一行：那行只能交給尾讀，不然進房會看到兩次。"""
+    p = write_jsonl(tmp_path / "race.jsonl", [user("第一句")])
+
+    class StatThenAppend:   # 量完大小立刻有人追加一行，重現兩步之間的空檔
+        def stat(self):
+            st = p.stat()
+            append_jsonl(p, [assistant("量完才寫進來的")])
+            return st
+
+        def __fspath__(self):
+            return str(p)
+
+    out = H.load_history(StatThenAppend())
+    items, _ = H.tail_items(p, out["size"])
+    texts = [i["text"] for i in out["items"]] + [i["text"] for i in items]
+    assert texts == ["第一句", "量完才寫進來的"]
+
+
+def test_codex_and_api_history_page_backwards(tmp_path):
+    """Codex / API 房「載入更早的訊息」要真的往前翻，不能每次回同一頁最新的。"""
+    cx = write_jsonl(tmp_path / "rollout.jsonl", [
+        {"type": "event_msg", "payload": {"type": "user_message", "message": f"第 {i} 句"}} for i in range(5)])
+    ap = write_jsonl(tmp_path / "api.jsonl", [{"role": "user", "content": f"第 {i} 句"} for i in range(5)])
+    for fn in (H.codex_history, H.api_history):
+        pages, before = [], None
+        for _ in range(5):
+            page = fn(cx if fn is H.codex_history else ap, before=before, limit=2)
+            pages.append([i["text"] for i in page["items"]])
+            if not page["more"]:
+                break
+            before = page["oldest"]
+        assert pages == [["第 3 句", "第 4 句"], ["第 1 句", "第 2 句"], ["第 0 句"]], fn.__name__

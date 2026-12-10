@@ -28,7 +28,7 @@ from logging.handlers import RotatingFileHandler
 import uvicorn
 
 from claude_chat.api import app
-from claude_chat.config import CLAUDE_ARGV, CONFIG, LOG_FILE, PORT, bind_hosts, log
+from claude_chat.config import CLAUDE_ARGV, CONFIG, LOG_FILE, PORT, bind_hosts, can_bind, log
 
 LISTENER_CHECK_S = 30
 STALL_S = 3   # 事件迴圈超過這麼多秒沒心跳＝被餓住了
@@ -55,6 +55,10 @@ async def _refused(host):
     return False
 
 
+def _can_bind(host):
+    return can_bind(host, PORT)   # 讀這個模組的 PORT（測試會換成空的埠）
+
+
 async def _serve(host, lifespan="auto"):
     """跑 uvicorn；監聽被關掉就在同一個位址補開一個（啟動程序不重跑）。
     Windows 的 Proactor 在接連線時遇到任何 OSError（例如客戶端排隊時先斷線的 WinError 64）就把監聽 socket 關掉、
@@ -63,6 +67,9 @@ async def _serve(host, lifespan="auto"):
     while not task.done():
         await asyncio.wait({task}, timeout=LISTENER_CHECK_S)
         if not task.done() and await _refused(host):
+            if not _can_bind(host):   # 位址不在了（Tailscale 斷線）：硬開會 sys.exit 拖垮整個行程，下一輪再看
+                log.warning("%s:%s 沒人在聽、位址也綁不上，等它回來", host, PORT)
+                continue
             log.warning("%s:%s 的監聽被關掉了，補開一個", host, PORT)
             asyncio.ensure_future(uvicorn.Server(_config(host, "off")).serve())
     await task

@@ -59,3 +59,26 @@ def test_restore_marks_previous_boot_runs_unknown_without_resurrecting_them(monk
     assert last["status"] == "unknown" and last["error"] == RESTART_NOTE and last["n_events"] == 3
     # 第二次啟動不會再補一次
     assert restore_from_store() == 0
+
+
+def test_new_conversation_sid_is_bound_to_its_run_on_init():
+    # 新對話登記時還沒有 sid，要等 init 才知道；不寫回資料庫的話，第一輪失敗或重啟中斷都用 sid 查不到
+    run = Run("r-new", "slug", None, "C:/x")
+    register(run, "claude")
+    run.sid = "sid-new"
+
+    async def go():
+        await _emit(run, {"kind": "init", "sid": "sid-new"})
+        await _emit(run, {"kind": "done", "ok": False, "sid": "sid-new", "error": "第一輪就失敗"})
+
+    asyncio.run(go())
+    last = S.last_run_for("sid-new")
+    assert last["run_id"] == "r-new" and last["status"] == "failed" and last["error"] == "第一輪就失敗"
+
+
+def test_init_does_not_overwrite_an_existing_sid():
+    run = Run("r-old", "slug", "sid-keep", "C:/x")
+    register(run, "peer")
+    asyncio.run(_emit(run, {"kind": "init", "sid": "sid-other"}))
+    assert S.last_run_for("sid-keep")["run_id"] == "r-old"
+    assert S.last_run_for("sid-other") is None

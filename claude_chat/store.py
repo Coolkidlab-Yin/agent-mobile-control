@@ -121,6 +121,11 @@ def run_close(run_id, ok, error=None, status=None):
        (st, time.time(), None if ok is None else int(bool(ok)), error, run_id))
 
 
+def run_bind_sid(run_id, sid):
+    """新對話登記時還沒有 sid，init 拿到後補寫；已經有 sid 的不改（只補空的）。"""
+    _q("UPDATE runs SET sid=? WHERE run_id=? AND sid IS NULL", (sid, run_id))
+
+
 def event_append(run_id, seq, ev):
     _q("INSERT OR IGNORE INTO run_events(run_id,seq,payload) VALUES(?,?,?)",
        (run_id, seq, json.dumps(ev, ensure_ascii=False)))
